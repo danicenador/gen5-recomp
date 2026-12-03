@@ -104,6 +104,7 @@ enum Next {
 /// Interpret from `target` (bit 0 selects Thumb) until the code returns to
 /// the `lr` it was entered with.
 pub fn run(cpu_ptr: *mut Cpu, target: u32) {
+    // SAFETY: the running CPU, with no reference to it live.
     let return_address = unsafe { (*cpu_ptr).r[14] } & !1;
     let mut pc = target & !1;
     let mut thumb = target & 1 != 0;
@@ -111,11 +112,13 @@ pub fn run(cpu_ptr: *mut Cpu, target: u32) {
     loop {
         steps += 1;
         if steps > STEP_LIMIT {
+            // SAFETY: the running machine, borrowed only to stop.
             unsafe { machine::get(cpu_ptr) }.stop(&format!(
                 "interpreter step limit at 0x{pc:08X} (entered at 0x{target:08X})"
             ));
         }
         let ins = {
+            // SAFETY: the running machine, borrowed until the instruction is fetched.
             let machine = unsafe { machine::get(cpu_ptr) };
             // Interpreted code is often a loop waiting on the ARM7.
             if steps.is_multiple_of(256) {
@@ -124,9 +127,10 @@ pub fn run(cpu_ptr: *mut Cpu, target: u32) {
             }
             fetch(machine, pc, thumb)
         };
-        let cpu = unsafe { &mut *cpu_ptr };
         trace(cpu_ptr, &ins);
-        let next = if condition(cpu, ins.cond) {
+        // SAFETY: the running CPU; the borrow ends with the condition check.
+        let taken = condition(unsafe { &*cpu_ptr }, ins.cond);
+        let next = if taken {
             execute(cpu_ptr, &ins)
         } else {
             Next::Continue
@@ -165,6 +169,7 @@ fn trace(cpu_ptr: *mut Cpu, ins: &Instruction) {
     }) else {
         return;
     };
+    // SAFETY: the running machine, borrowed for the frame number.
     if unsafe { machine::get(cpu_ptr) }.frame() < *from {
         return;
     }
@@ -173,6 +178,7 @@ fn trace(cpu_ptr: *mut Cpu, ins: &Instruction) {
         return;
     }
     out.1 += 1;
+    // SAFETY: the running CPU, borrowed until the line is written.
     let cpu = unsafe { &*cpu_ptr };
     let r = &cpu.r;
     let _ = writeln!(
@@ -213,11 +219,14 @@ fn read_reg(cpu: &Cpu, ins: &Instruction, reg: arm::Reg) -> u32 {
 /// A call from interpreted code: native function if there is one,
 /// otherwise interpret the callee.
 fn call(cpu: *mut Cpu, target: u32, link: u32) {
+    // SAFETY: the running CPU, with no reference to it live.
     unsafe { (*cpu).r[14] = link };
     machine::call_any(cpu, target);
 }
 
 fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
+    // SAFETY: the running CPU. Arms that call out of the interpreter stop
+    // using this borrow before the call and take a fresh one after it.
     let cpu = unsafe { &mut *cpu_ptr };
     let return_link = ins.end() | u32::from(ins.thumb);
     let state = |value: u32| value | u32::from(ins.thumb);
@@ -283,7 +292,9 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
             }
             if rd == PC {
                 if set_flags {
+                    // SAFETY: the running machine.
                     let machine = unsafe { machine::get(cpu_ptr) };
+                    // SAFETY: the CPU borrowed afresh; `cpu` is not used again.
                     machine.banks.leave(unsafe { &mut *cpu_ptr });
                     return Next::Jump(result);
                 }
@@ -442,8 +453,15 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
             } else {
                 moved
             };
+            let stored = if rt == PC {
+                ins.pc_value() + 4
+            } else {
+                cpu.r[rt.0 as usize]
+            };
+            let stored_second = cpu.r[(rt.0 as usize + 1) % 16];
+            // SAFETY: the running machine. Its accesses can reach the CPU
+            // (a FIFO write records `lr`), so the CPU is borrowed afresh after.
             let machine = unsafe { machine::get(cpu_ptr) };
-            let cpu = unsafe { &mut *cpu_ptr };
             if load {
                 let value = match size {
                     MemSize::Word => machine.read32(address).rotate_right((address & 3) * 8),
@@ -454,6 +472,8 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                     MemSize::Double => machine.read32(address),
                 };
                 let second = (size == MemSize::Double).then(|| machine.read32(address + 4));
+                // SAFETY: the machine accesses are over.
+                let cpu = unsafe { &mut *cpu_ptr };
                 if addressing != Addressing::Offset {
                     cpu.r[rn.0 as usize] = moved;
                 }
@@ -465,23 +485,19 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                     cpu.r[rt.0 as usize + 1] = second;
                 }
             } else {
-                let value = if rt == PC {
-                    ins.pc_value() + 4
-                } else {
-                    cpu.r[rt.0 as usize]
-                };
                 match size {
-                    MemSize::Word => machine.write32(address, value),
-                    MemSize::Byte => machine.write8(address, value),
-                    MemSize::Half => machine.write16(address, value),
+                    MemSize::Word => machine.write32(address, stored),
+                    MemSize::Byte => machine.write8(address, stored),
+                    MemSize::Half => machine.write16(address, stored),
                     MemSize::Double => {
-                        machine.write32(address, value);
-                        machine.write32(address + 4, cpu.r[rt.0 as usize + 1]);
+                        machine.write32(address, stored);
+                        machine.write32(address + 4, stored_second);
                     }
                     MemSize::SignedByte | MemSize::SignedHalf => {}
                 }
                 if addressing != Addressing::Offset {
-                    cpu.r[rn.0 as usize] = moved;
+                    // SAFETY: the machine accesses are over.
+                    unsafe { (*cpu_ptr).r[rn.0 as usize] = moved };
                 }
             }
             Next::Continue
@@ -506,8 +522,10 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                 BlockMode::Ia | BlockMode::Ib => base.wrapping_add(bytes),
                 BlockMode::Da | BlockMode::Db => base.wrapping_sub(bytes),
             };
+            let registers = cpu.r;
+            // SAFETY: the running machine. Its accesses can reach the CPU,
+            // so the registers were copied first and are written after.
             let machine = unsafe { machine::get(cpu_ptr) };
-            let cpu = unsafe { &mut *cpu_ptr };
             let mut address = start;
             let mut values = [0_u32; 16];
             for reg in (0..16).filter(|reg| regs & (1 << reg) != 0) {
@@ -519,12 +537,14 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                     } else if reg == rn.0 as usize {
                         base
                     } else {
-                        cpu.r[reg]
+                        registers[reg]
                     };
                     machine.write32(address, value);
                 }
                 address = address.wrapping_add(4);
             }
+            // SAFETY: the machine accesses are over.
+            let cpu = unsafe { &mut *cpu_ptr };
             if writeback {
                 cpu.r[rn.0 as usize] = end;
             }
@@ -542,10 +562,10 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
             Next::Continue
         }
         Op::Swap { byte, rd, rm, rn } => {
-            let machine = unsafe { machine::get(cpu_ptr) };
-            let cpu = unsafe { &mut *cpu_ptr };
             let address = cpu.r[rn.0 as usize];
             let value = cpu.r[rm.0 as usize];
+            // SAFETY: the running machine; the CPU is written afresh after.
+            let machine = unsafe { machine::get(cpu_ptr) };
             let old = if byte {
                 let old = machine.read8(address);
                 machine.write8(address, value);
@@ -555,7 +575,8 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                 machine.write32(address, value);
                 old
             };
-            cpu.r[rd.0 as usize] = old;
+            // SAFETY: the machine accesses are over.
+            unsafe { (*cpu_ptr).r[rd.0 as usize] = old };
             Next::Continue
         }
         Op::Branch {
@@ -589,7 +610,9 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
             }
         }
         Op::Mrs { rd, spsr } => {
-            cpu.r[rd.0 as usize] = machine::host_read_psr(cpu_ptr, u32::from(spsr));
+            let value = machine::host_read_psr(cpu_ptr, u32::from(spsr));
+            // SAFETY: the host call is over.
+            unsafe { (*cpu_ptr).r[rd.0 as usize] = value };
             Next::Continue
         }
         Op::Msr {
@@ -643,7 +666,8 @@ fn execute(cpu_ptr: *mut Cpu, ins: &Instruction) -> Next {
                 u32::from(opc2),
             );
             if rd != PC {
-                cpu.r[rd.0 as usize] = value;
+                // SAFETY: the host call is over.
+                unsafe { (*cpu_ptr).r[rd.0 as usize] = value };
             }
             Next::Continue
         }

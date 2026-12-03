@@ -3,8 +3,11 @@
 use super::*;
 
 pub(super) fn swi(cpu: *mut Cpu, number: u32) {
+    // SAFETY: the running machine. In the arms that run guest code
+    // (`interrupt_wait`, `halt`) that call is its last use.
     let machine = unsafe { machine(cpu) };
     machine.record(Event::Swi(number));
+    // SAFETY: the running CPU, with no reference to it live.
     let r = unsafe { (*cpu).r };
     match number {
         0x00 => machine.soft_reset(),
@@ -19,6 +22,7 @@ pub(super) fn swi(cpu: *mut Cpu, number: u32) {
                 machine.stop("BIOS Div by zero");
             }
             let quotient = numerator.wrapping_div(denominator);
+            // SAFETY: the running CPU, borrowed for the results.
             let cpu = unsafe { &mut *cpu };
             cpu.r[0] = quotient as u32;
             cpu.r[1] = numerator.wrapping_rem(denominator) as u32;
@@ -26,6 +30,7 @@ pub(super) fn swi(cpu: *mut Cpu, number: u32) {
         }
         0x0B => machine.cpu_set(r[0], r[1], r[2], false),
         0x0C => machine.cpu_set(r[0], r[1], r[2], true),
+        // SAFETY: the running CPU, with no reference to it live.
         0x0D => unsafe { (*cpu).r[0] = r[0].isqrt() },
         0x0E => {
             let mut crc = r[0] & 0xFFFF;
@@ -39,8 +44,10 @@ pub(super) fn swi(cpu: *mut Cpu, number: u32) {
                     };
                 }
             }
+            // SAFETY: the running CPU, with no reference to it live.
             unsafe { (*cpu).r[0] = crc };
         }
+        // SAFETY: the running CPU, with no reference to it live.
         0x0F => unsafe { (*cpu).r[0] = 0 },
         0x11 | 0x12 => machine.lz77(r[0], r[1]),
         0x14 | 0x15 => machine.run_length(r[0], r[1]),

@@ -105,10 +105,9 @@ impl Machine {
             );
         }
         // The running thread's call chain, from its system-mode stack.
-        let sp = {
-            let cpu = unsafe { &*self.cpu };
-            self.banks.banked_sp(cpu, crate::nds::cpu::MODE_SYSTEM)
-        };
+        let sp = self
+            .banks
+            .banked_sp(self.cpu(), crate::nds::cpu::MODE_SYSTEM);
         let chain: Vec<String> = (0..128)
             .map(|slot| self.read32(sp.wrapping_add(4 * slot)))
             .filter(|&word| (0x0200_4000..0x0230_0000).contains(&word))

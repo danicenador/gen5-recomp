@@ -126,6 +126,9 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
             library_path.display()
         )
     })?;
+    // SAFETY: both symbols are the library's own exports with these
+    // signatures (`gen5host.c` and the generated table), and the table lives as
+    // long as the library, which the machine keeps.
     let (set_host, table) = unsafe {
         let set_host = *library
             .get::<unsafe extern "C" fn(*const Host)>(b"gen5_set_host\0")
@@ -245,14 +248,20 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         machine.memory.main[offset..offset + 4].copy_from_slice(&card::CHIP_ID.to_le_bytes());
     }
 
+    // Both live for the rest of the process from here on, and are reached
+    // through these pointers: generated code holds the CPU's, and the CPU
+    // holds the machine's in `runtime`.
+    let machine = Box::into_raw(machine);
     {
-        let cpu = unsafe { &mut *cpu };
-        cpu.read_pages = machine.memory.read_pages.as_mut_ptr();
-        cpu.write_pages = machine.memory.write_pages.as_mut_ptr();
-        cpu.runtime = (&mut *machine as *mut Machine).cast::<c_void>();
-        machine.banks.set_banked_sp(cpu, MODE_IRQ, 0x0080_3FA0);
-        machine.banks.set_banked_sp(cpu, MODE_SYSTEM, 0x0080_3EC0);
+        // SAFETY: both were just made, and nothing else refers to them yet.
+        let (cpu, machine_ref) = unsafe { (&mut *cpu, &mut *machine) };
+        (cpu.read_pages, cpu.write_pages) = machine_ref.memory.page_tables();
+        machine_ref.banks.set_banked_sp(cpu, MODE_IRQ, 0x0080_3FA0);
+        machine_ref
+            .banks
+            .set_banked_sp(cpu, MODE_SYSTEM, 0x0080_3EC0);
         cpu.r[13] = 0x0080_3FC0;
+        cpu.runtime = machine.cast::<c_void>();
     }
 
     let host = Host {
@@ -275,6 +284,8 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         tick: host_tick,
         stack_mismatch: host_stack_mismatch,
     };
+    // SAFETY: `gen5_set_host` copies the table, whose callbacks all have the
+    // signatures `Gen5Host` declares.
     unsafe { set_host(&host) };
 
     let entry = manifest.arm9.binary.entry;
@@ -282,19 +293,21 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         "Booting ARM9 entry 0x{entry:08X} with {} functions",
         table.len()
     );
-    if machine.options.speed.is_some() && !machine.key_repeat.is_found() {
-        eprintln!(
-            "fast-forward: this game's key repeat was not recognised, so menus will repeat keys faster too"
-        );
-    }
-    // The machine is reached through `cpu.runtime` from here on.
-    let machine = Box::leak(machine);
+    let seconds = {
+        // SAFETY: no guest code has run yet, so nothing else borrows it.
+        let machine = unsafe { &*machine };
+        if machine.options.speed.is_some() && !machine.key_repeat.is_found() {
+            eprintln!(
+                "fast-forward: this game's key repeat was not recognised, so menus will repeat keys faster too"
+            );
+        }
+        machine.options.seconds
+    };
     // Generated code that loops without calling the runtime cannot be
     // interrupted; after the wall-clock limit, report from another thread.
     // The report reads state the game thread is changing, so it is only a
     // snapshot for diagnosis, and the process exits right after it.
-    let watched = machine as *mut Machine as usize;
-    let seconds = machine.options.seconds;
+    let watched = machine as usize;
     std::thread::spawn(move || {
         if seconds == 0 {
             return;
@@ -309,6 +322,8 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
     crate::nds::threads::run_boot(move || {
         let cpu = cpu_address as *mut Cpu;
         call_target(cpu, entry);
+        // SAFETY: the guest code has returned, so nothing else borrows the
+        // machine.
         unsafe { get(cpu) }.stop("the entry function returned");
     })
 }

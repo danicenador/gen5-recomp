@@ -5,6 +5,33 @@
 //! generated code, so the machine is reached through the raw pointer stored
 //! in `Cpu::runtime`. Functions that call into generated code take the CPU
 //! pointer and only borrow the machine between those calls.
+//!
+//! # Aliasing
+//!
+//! The CPU state and the machine are two heap objects leaked at boot, so
+//! raw pointers to them stay valid for the rest of the process. Generated
+//! code reads and writes the CPU through its pointer, and reaches the
+//! machine through the host callbacks. The `unsafe` blocks that turn these
+//! pointers into references rely on these rules:
+//!
+//! - A borrow of the machine (`machine`, `get`) ends before anything that
+//!   can run guest code or borrow the machine again: `call_any`,
+//!   `call_target`, interrupt delivery, thread switches.
+//! - A borrow of the CPU ends before anything that can reach the CPU
+//!   another way: the calls above, the host callbacks, and the machine's
+//!   memory accesses (a FIFO write records `lr` through `Machine::cpu`).
+//!   Registers needed after such a call are copied out before it, and
+//!   results are written through a fresh borrow after it.
+//! - Finding the machine reads `Cpu::runtime`, so the machine is borrowed
+//!   before the CPU, never while a borrow of the CPU is still to be used.
+//! - References are always taken from the two pointers made at boot (or
+//!   copies of them), never from another reference, so ending one borrow
+//!   never invalidates a pointer that is kept.
+//! - The page tables point into `memory::Ram` buffers, which never move.
+//! - One host thread runs guest code at a time (see `threads`), so the
+//!   borrows of different threads never overlap. The wall-clock watchdog
+//!   in `boot` is the exception: it reads the machine to write a report,
+//!   then ends the process.
 
 use super::backup::{self, Backup};
 use super::card::{self, Card};
@@ -381,17 +408,23 @@ const BUTTON_XY: u32 = 0x027F_FFA8;
 const POLL_LIMIT: u64 = 20_000_000;
 const WAIT_LIMIT_FRAMES: u64 = 600;
 
-/// SAFETY: `cpu.runtime` points at the boxed machine for the whole run.
+/// The machine a CPU belongs to.
+///
+/// # Safety
+/// `cpu` must be the CPU of a booted machine, and the borrow must follow
+/// the aliasing rules in the module docs.
 unsafe fn machine<'a>(cpu: *mut Cpu) -> &'a mut Machine {
+    // SAFETY: the caller's CPU belongs to a booted machine, which
+    // `runtime` points at and which is never freed.
     unsafe { &mut *((*cpu).runtime as *mut Machine) }
 }
 
-/// The machine a CPU belongs to, for the interpreter.
+/// The machine a CPU belongs to, for the interpreter and thread switches.
 ///
 /// # Safety
-/// `cpu` must be the CPU of a booted machine; the borrow must end before
-/// control passes to generated code.
+/// As for `machine`.
 pub(super) unsafe fn get<'a>(cpu: *mut Cpu) -> &'a mut Machine {
+    // SAFETY: the caller upholds the same contract.
     unsafe { machine(cpu) }
 }
 
@@ -427,17 +460,19 @@ impl Machine {
         self.events.push_back(event);
     }
 
-    fn cpu(&mut self) -> &mut Cpu {
-        // SAFETY: the CPU outlives the machine and is only touched from the
-        // single thread running the game.
-        unsafe { &mut *self.cpu }
+    /// The CPU's registers, for the machine's own records and checks.
+    fn cpu(&self) -> &Cpu {
+        // SAFETY: the CPU is leaked at boot, and machine methods run only
+        // while no other code holds a mutable borrow of it.
+        unsafe { &*self.cpu }
     }
 
     // --- Memory access for host code (BIOS functions, DMA) -------------
 
     pub fn read8(&mut self, address: u32) -> u32 {
         match self.memory.byte(address, false) {
-            // SAFETY: mapped pages point into live buffers.
+            // SAFETY: a mapped address points into a `Ram` buffer, with the
+            // rest of its page after it.
             Some(byte) => u32::from(unsafe { *byte }),
             None => self.read_slow(address, 1),
         }
@@ -446,6 +481,8 @@ impl Machine {
     pub fn read16(&mut self, address: u32) -> u32 {
         let address = address & !1;
         match self.memory.byte(address, false) {
+            // SAFETY: as in `read8`; the address is aligned, so the access stays
+            // in its page.
             Some(byte) => u32::from(unsafe { (byte as *const u16).read_unaligned() }),
             None => self.read_slow(address, 2),
         }
@@ -454,6 +491,8 @@ impl Machine {
     pub fn read32(&mut self, address: u32) -> u32 {
         let address = address & !3;
         match self.memory.byte(address, false) {
+            // SAFETY: as in `read8`; the address is aligned, so the access stays
+            // in its page.
             Some(byte) => unsafe { (byte as *const u32).read_unaligned() },
             None => self.read_slow(address, 4),
         }
@@ -461,6 +500,7 @@ impl Machine {
 
     pub fn write8(&mut self, address: u32, value: u32) {
         match self.memory.byte(address, true) {
+            // SAFETY: as in `read8`.
             Some(byte) => unsafe { *byte = value as u8 },
             None => self.write_slow(address, 1, value),
         }
@@ -469,6 +509,8 @@ impl Machine {
     pub fn write16(&mut self, address: u32, value: u32) {
         let address = address & !1;
         match self.memory.byte(address, true) {
+            // SAFETY: as in `read8`; the address is aligned, so the access stays
+            // in its page.
             Some(byte) => unsafe { (byte as *mut u16).write_unaligned(value as u16) },
             None => self.write_slow(address, 2, value),
         }
@@ -477,6 +519,8 @@ impl Machine {
     pub fn write32(&mut self, address: u32, value: u32) {
         let address = address & !3;
         match self.memory.byte(address, true) {
+            // SAFETY: as in `read8`; the address is aligned, so the access stays
+            // in its page.
             Some(byte) => unsafe { (byte as *mut u32).write_unaligned(value) },
             None => self.write_slow(address, 4, value),
         }
@@ -1140,6 +1184,7 @@ pub(super) fn call_any(cpu: *mut Cpu, target: u32) {
                 "call to 0x{target:08X} in Thumb state, but the function there is ARM"
             )),
             None => {
+                // SAFETY: the running CPU, with no reference to it live.
                 let lr = unsafe { (*cpu).r[14] };
                 machine.record(Event::Interpret { target, lr });
                 None
@@ -1157,6 +1202,7 @@ pub(super) fn call_any(cpu: *mut Cpu, target: u32) {
 /// call the handler stored at the end of DTCM.
 fn deliver_interrupts(cpu: *mut Cpu) -> bool {
     let (handler, saved) = {
+        // SAFETY: the running machine; the borrow ends before the handler runs.
         let machine = unsafe { machine(cpu) };
         let pending = machine.io.pending();
         if pending == 0 {
@@ -1164,18 +1210,24 @@ fn deliver_interrupts(cpu: *mut Cpu) -> bool {
         }
         machine.record(Event::Irq(pending));
         let handler = machine.read32(machine.memory.dtcm_base + 0x3FFC);
-        let cpu = unsafe { &mut *cpu };
-        let saved = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[12]];
-        machine.banks.enter(cpu, MODE_IRQ);
-        cpu.r[14] = 0xFFFF_0000;
+        // SAFETY: the running CPU; the machine accesses are over.
+        let state = unsafe { &mut *cpu };
+        let saved = [state.r[0], state.r[1], state.r[2], state.r[3], state.r[12]];
+        machine.banks.enter(state, MODE_IRQ);
+        state.r[14] = 0xFFFF_0000;
         (handler, saved)
     };
     call_target(cpu, handler);
-    let machine = unsafe { machine(cpu) };
-    let cpu = unsafe { &mut *cpu };
-    machine.banks.leave(cpu);
-    [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[12]] = saved;
-    if let Some(info) = machine.pending_switch.take() {
+    let switch = {
+        // SAFETY: see `machine`; the handler has returned.
+        let machine = unsafe { machine(cpu) };
+        // SAFETY: the running CPU, borrowed until the registers are back.
+        let state = unsafe { &mut *cpu };
+        machine.banks.leave(state);
+        [state.r[0], state.r[1], state.r[2], state.r[3], state.r[12]] = saved;
+        machine.pending_switch.take()
+    };
+    if let Some(info) = switch {
         super::threads::reschedule_after_irq(cpu, info);
     }
     true
@@ -1190,6 +1242,7 @@ fn halt(cpu: *mut Cpu) {
 }
 
 fn advance_frame(cpu: *mut Cpu) {
+    // SAFETY: the running machine, borrowed for this function only.
     let machine = unsafe { machine(cpu) };
     machine.io.advance_to_vblank();
     machine.present();
@@ -1203,6 +1256,7 @@ fn advance_frame(cpu: *mut Cpu) {
 /// check flags at the end of DTCM.
 fn interrupt_wait(cpu: *mut Cpu, discard: bool, mask: u32) {
     let flags_address = {
+        // SAFETY: the running machine, borrowed for this block only.
         let machine = unsafe { machine(cpu) };
         let address = machine.memory.dtcm_base + 0x3FF8;
         if discard {
@@ -1211,12 +1265,15 @@ fn interrupt_wait(cpu: *mut Cpu, discard: bool, mask: u32) {
         }
         address
     };
+    // SAFETY: the running machine, borrowed for the frame number.
     let start = unsafe { machine(cpu) }.io.frame;
     loop {
         if !deliver_interrupts(cpu) {
             advance_frame(cpu);
             deliver_interrupts(cpu);
         }
+        // SAFETY: the running machine; interrupts were delivered before this
+        // borrow.
         let machine = unsafe { machine(cpu) };
         let flags = machine.read32(flags_address);
         if flags & mask != 0 {

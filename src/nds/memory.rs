@@ -5,6 +5,11 @@
 //! modelled at page granularity, which is exact for every region except
 //! palette and OAM (2 KiB, stored in a 4 KiB page each). VRAM pages follow
 //! the bank mapping in `Vram`; unmapped VRAM goes through the runtime.
+//!
+//! The page tables hold raw pointers into the `Ram` buffers, so those
+//! buffers keep their size and place for as long as the memory exists.
+
+use std::ops::{Deref, DerefMut};
 
 use super::vram::Vram;
 
@@ -17,17 +22,54 @@ const DTCM_SIZE: usize = 16 * 1024;
 const SHARED_WRAM_SIZE: usize = 32 * 1024;
 const PAGE: usize = 1 << PAGE_SHIFT;
 
+/// A buffer of guest memory that the page tables point into.
+///
+/// It can only be read and written as a slice, never resized, and only
+/// `nds` can make one, so the pointers into it stay valid. It wraps a `Vec`
+/// rather than a `Box<[u8]>` because pointers from `Vec::as_mut_ptr` stay
+/// valid while the buffer is also used through slices, where pointers
+/// taken through a `Box` would not.
+pub struct Ram(Vec<u8>);
+
+impl Ram {
+    pub(super) fn zeroed(len: usize) -> Self {
+        Self(vec![0; len])
+    }
+
+    /// The start of the buffer, for the page tables.
+    fn base(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+}
+
+impl Deref for Ram {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl DerefMut for Ram {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 pub struct Memory {
-    pub main: Vec<u8>,
-    pub itcm: Vec<u8>,
-    pub dtcm: Vec<u8>,
-    pub shared_wram: Vec<u8>,
-    pub palette: Vec<u8>,
+    pub main: Ram,
+    pub itcm: Ram,
+    pub dtcm: Ram,
+    pub shared_wram: Ram,
+    pub palette: Ram,
     pub vram: Vram,
-    pub oam: Vec<u8>,
-    pub bios: Vec<u8>,
-    pub read_pages: Vec<*mut u8>,
-    pub write_pages: Vec<*mut u8>,
+    pub oam: Ram,
+    pub bios: Ram,
+    /// Host pointers for each guest page, or null where the runtime
+    /// handles the access. Filled in place, never resized: the CPU holds
+    /// pointers to both tables.
+    read_pages: Vec<*mut u8>,
+    write_pages: Vec<*mut u8>,
     /// Tightly coupled memory layout, set through CP15.
     pub itcm_enabled: bool,
     pub itcm_end: u32,
@@ -39,14 +81,14 @@ pub struct Memory {
 impl Memory {
     pub fn new() -> Self {
         let mut memory = Self {
-            main: vec![0; MAIN_RAM_SIZE],
-            itcm: vec![0; ITCM_SIZE],
-            dtcm: vec![0; DTCM_SIZE],
-            shared_wram: vec![0; SHARED_WRAM_SIZE],
-            palette: vec![0; PAGE],
+            main: Ram::zeroed(MAIN_RAM_SIZE),
+            itcm: Ram::zeroed(ITCM_SIZE),
+            dtcm: Ram::zeroed(DTCM_SIZE),
+            shared_wram: Ram::zeroed(SHARED_WRAM_SIZE),
+            palette: Ram::zeroed(PAGE),
             vram: Vram::new(),
-            oam: vec![0; PAGE],
-            bios: vec![0; 32 * 1024],
+            oam: Ram::zeroed(PAGE),
+            bios: Ram::zeroed(32 * 1024),
             read_pages: vec![std::ptr::null_mut(); PAGE_COUNT],
             write_pages: vec![std::ptr::null_mut(); PAGE_COUNT],
             // The ARM9 BIOS leaves ITCM over the first 32 MiB and DTCM at
@@ -61,17 +103,23 @@ impl Memory {
         memory
     }
 
+    /// The read and write page tables, for the CPU state generated code
+    /// reads them from. They stay at these addresses.
+    pub(super) fn page_tables(&mut self) -> (*mut *mut u8, *mut *mut u8) {
+        (self.read_pages.as_mut_ptr(), self.write_pages.as_mut_ptr())
+    }
+
     /// Rebuild the page tables after a layout change.
     pub fn remap(&mut self) {
         self.read_pages.fill(std::ptr::null_mut());
         self.write_pages.fill(std::ptr::null_mut());
-        let map = |pages: &mut Vec<*mut u8>, start: u32, end: u32, buffer: &mut Vec<u8>| {
+        let map = |pages: &mut [*mut u8], start: u32, end: u32, buffer: &mut Ram| {
             let mask = buffer.len() as u32 - 1;
-            let base = buffer.as_mut_ptr();
+            let base = buffer.base();
             for page in (start >> PAGE_SHIFT)..(end >> PAGE_SHIFT) {
                 let offset = ((page << PAGE_SHIFT) & mask) as usize;
-                // SAFETY: `offset` is inside `buffer`, which lives as long as
-                // `self` and is never reallocated.
+                // SAFETY: buffer lengths are powers of two of at least a
+                // page, so `offset` and the page after it are inside it.
                 pages[page as usize] = unsafe { base.add(offset) };
             }
         };
@@ -80,11 +128,11 @@ impl Memory {
             map(pages, 0x0300_0000, 0x0400_0000, &mut self.shared_wram);
             map(pages, 0x0500_0000, 0x0600_0000, &mut self.palette);
             map(pages, 0x0700_0000, 0x0800_0000, &mut self.oam);
-            let banks = self.vram.banks.as_mut_ptr();
+            let banks = self.vram.banks.base();
             for page in (0x0600_0000_u32 >> PAGE_SHIFT)..(0x0700_0000 >> PAGE_SHIFT) {
                 if let Some(offset) = self.vram.cpu_offset(page << PAGE_SHIFT) {
-                    // SAFETY: the offset is inside the bank buffer, which is
-                    // never reallocated.
+                    // SAFETY: mapped pieces of VRAM are whole pages inside
+                    // the bank buffer.
                     pages[page as usize] = unsafe { banks.add(offset) };
                 }
             }
@@ -105,7 +153,8 @@ impl Memory {
             &mut self.bios,
         );
         // `map` cannot reach the last page because `end` would overflow.
-        self.read_pages[PAGE_COUNT - 1] = unsafe { self.bios.as_mut_ptr().add(0x7000) };
+        // SAFETY: the BIOS buffer is 32 KiB, so its last page starts at 0x7000.
+        self.read_pages[PAGE_COUNT - 1] = unsafe { self.bios.base().add(0x7000) };
     }
 
     /// Remap only the VRAM pages, after VRAMCNT changed. Games remap banks
@@ -123,14 +172,14 @@ impl Memory {
         {
             return self.remap();
         }
-        let banks = self.vram.banks.as_mut_ptr();
+        let banks = self.vram.banks.base();
         for page in (0x0600_0000_u32 >> PAGE_SHIFT)..(0x0700_0000 >> PAGE_SHIFT) {
             let pointer =
                 self.vram
                     .cpu_offset(page << PAGE_SHIFT)
                     .map_or(std::ptr::null_mut(), |offset| {
-                        // SAFETY: the offset is inside the bank buffer, which is
-                        // never reallocated.
+                        // SAFETY: mapped pieces of VRAM are whole pages
+                        // inside the bank buffer.
                         unsafe { banks.add(offset) }
                     });
             self.read_pages[page as usize] = pointer;
@@ -146,7 +195,7 @@ impl Memory {
             &self.read_pages
         };
         let page = pages[(address >> PAGE_SHIFT) as usize];
-        // SAFETY: page pointers point at least PAGE bytes into a buffer.
+        // SAFETY: a mapped page has a whole page of its buffer after it.
         (!page.is_null()).then(|| unsafe { page.add((address & (PAGE as u32 - 1)) as usize) })
     }
 
@@ -177,6 +226,7 @@ mod tests {
         memory.dtcm_base = 0x027E_0000;
         memory.remap();
         memory.dtcm[0x10] = 0x55;
+        // SAFETY: as above.
         unsafe {
             assert_eq!(*memory.byte(0x027E_0010, false).unwrap(), 0x55);
         }

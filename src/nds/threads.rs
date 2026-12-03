@@ -74,7 +74,9 @@ pub(super) extern "C" fn host_hle(cpu: *mut Cpu, id: u32) {
         id if id == Hle::SaveContext as u32 => save_context(cpu),
         id if id == Hle::LoadContext as u32 => load_context(cpu),
         id if id == Hle::IrqThreadSwitch as u32 => irq_thread_switch(cpu),
+        // SAFETY: the running machine, borrowed for this call only.
         id if id == Hle::OptionsInput as u32 => unsafe { machine::get(cpu) }.observe_options(),
+        // SAFETY: the running machine, borrowed only to stop.
         _ => unsafe { machine::get(cpu) }.stop(&format!("unknown HLE routine {id}")),
     }
 }
@@ -82,12 +84,17 @@ pub(super) extern "C" fn host_hle(cpu: *mut Cpu, id: u32) {
 /// Write the CPU state to a context and mark it resumable by this host
 /// thread. `r0` is the value the context's r0 slot gets.
 fn write_context(cpu_ptr: *mut Cpu, context: u32, r0: u32) {
+    // SAFETY: see `machine::get`; memory writes can reach the CPU, so its
+    // state is copied out before them.
     let machine = unsafe { machine::get(cpu_ptr) };
-    let cpu = unsafe { &mut *cpu_ptr };
-    let cpsr = machine.banks.cpsr(cpu);
-    let svc_sp = machine.banks.banked_sp(cpu, MODE_SVC);
+    let (registers, cpsr, svc_sp) = {
+        // SAFETY: the running CPU, borrowed until the copy is made.
+        let cpu = unsafe { &*cpu_ptr };
+        let svc_sp = machine.banks.banked_sp(cpu, MODE_SVC);
+        (cpu.r, machine.banks.cpsr(cpu), svc_sp)
+    };
     machine.write32(context, cpsr);
-    for (index, &register) in cpu.r[..15].iter().enumerate() {
+    for (index, &register) in registers[..15].iter().enumerate() {
         let value = if index == 0 { r0 } else { register };
         machine.write32(context + CONTEXT_REGISTERS + 4 * index as u32, value);
     }
@@ -101,22 +108,27 @@ fn write_context(cpu_ptr: *mut Cpu, context: u32, r0: u32) {
 }
 
 fn save_context(cpu_ptr: *mut Cpu) {
+    // SAFETY: the running CPU, with no reference to it live.
     let context = unsafe { (*cpu_ptr).r[0] };
     // r0 = 1: what `SaveContext` returns when the context is resumed.
     write_context(cpu_ptr, context, 1);
+    // SAFETY: the running CPU, with no reference to it live.
     unsafe { (*cpu_ptr).r[0] = 0 };
 }
 
 /// Load a context's registers and mode into the CPU.
 fn restore(cpu_ptr: *mut Cpu, context: u32) {
+    // SAFETY: see `machine::get`; the context is read before the CPU is
+    // borrowed, since memory reads can reach the CPU too.
     let machine = unsafe { machine::get(cpu_ptr) };
-    let cpu = unsafe { &mut *cpu_ptr };
     let cpsr = machine.read32(context);
-    machine.banks.set_cpsr(cpu, cpsr, 0xF);
-    for (index, register) in cpu.r[..15].iter_mut().enumerate() {
-        *register = machine.read32(context + CONTEXT_REGISTERS + 4 * index as u32);
-    }
+    let registers: [u32; 15] =
+        std::array::from_fn(|index| machine.read32(context + CONTEXT_REGISTERS + 4 * index as u32));
     let svc_sp = machine.read32(context + CONTEXT_SVC_SP);
+    // SAFETY: the memory reads are over.
+    let cpu = unsafe { &mut *cpu_ptr };
+    machine.banks.set_cpsr(cpu, cpsr, 0xF);
+    cpu.r[..15].copy_from_slice(&registers);
     machine.banks.set_banked_sp(cpu, MODE_SVC, svc_sp);
 }
 
@@ -134,6 +146,7 @@ fn my_context() -> Option<u32> {
 /// Give the CPU to `target`'s thread and wait until this thread is resumed.
 /// Returns false, without waiting, if `target` is this thread's context.
 fn hand_off(cpu_ptr: *mut Cpu, target: u32) -> bool {
+    // SAFETY: the running machine; its last use is before the thread switch.
     let machine = unsafe { machine::get(cpu_ptr) };
     let resumable = machine.read32(target + CONTEXT_PC) == RESUME_PC;
     let parked = SAVED
@@ -155,6 +168,7 @@ fn hand_off(cpu_ptr: *mut Cpu, target: u32) -> bool {
 }
 
 fn load_context(cpu_ptr: *mut Cpu) {
+    // SAFETY: the running CPU, with no reference to it live.
     let target = unsafe { (*cpu_ptr).r[0] };
     let mine = my_context();
     if !hand_off(cpu_ptr, target) {
@@ -180,11 +194,15 @@ const STATE_READY: u32 = 1;
 /// from the handler (pop the `lr` it saved), and switch threads once the
 /// interrupt is over.
 fn irq_thread_switch(cpu_ptr: *mut Cpu) {
+    let info = {
+        // SAFETY: the running CPU, borrowed before the machine is used.
+        let cpu = unsafe { &mut *cpu_ptr };
+        cpu.r[13] = cpu.r[13].wrapping_add(4);
+        cpu.r[12]
+    };
+    // SAFETY: see `machine::get`.
     let machine = unsafe { machine::get(cpu_ptr) };
-    let cpu = unsafe { &mut *cpu_ptr };
-    let info = cpu.r[12];
     machine.write16(info, 0);
-    cpu.r[13] = cpu.r[13].wrapping_add(4);
     machine.pending_switch = Some(info);
 }
 
@@ -192,6 +210,8 @@ fn irq_thread_switch(cpu_ptr: *mut Cpu) {
 /// not the interrupted one. The interrupted thread's whole state is kept on
 /// this host thread and restored when it is scheduled again.
 pub(super) fn reschedule_after_irq(cpu_ptr: *mut Cpu, info: u32) {
+    // SAFETY: see `machine::get`; this borrow ends before the snapshot,
+    // which takes its own.
     let machine = unsafe { machine::get(cpu_ptr) };
     // The list is sorted by priority, so the first ready thread wins.
     let mut next = machine.read32(info + INFO_LIST);
@@ -202,9 +222,10 @@ pub(super) fn reschedule_after_irq(cpu_ptr: *mut Cpu, info: u32) {
     if next == 0 || next == current {
         return;
     }
-    let snapshot = Snapshot::take(cpu_ptr);
     let callback = machine.read32(info + INFO_SWITCH_CALLBACK);
+    let snapshot = Snapshot::take(cpu_ptr);
     if callback != 0 {
+        // SAFETY: the running CPU, borrowed until the callback is called.
         let cpu = unsafe { &mut *cpu_ptr };
         cpu.r[0] = current;
         cpu.r[1] = next;
@@ -212,6 +233,7 @@ pub(super) fn reschedule_after_irq(cpu_ptr: *mut Cpu, info: u32) {
         machine::call_any(cpu_ptr, callback);
         snapshot.restore(cpu_ptr);
     }
+    // SAFETY: see `machine::get`.
     let machine = unsafe { machine::get(cpu_ptr) };
     machine.write32(info + INFO_CURRENT, next);
     // The thread's context is the start of its OSThread.
@@ -231,7 +253,9 @@ struct Snapshot {
 
 impl Snapshot {
     fn take(cpu_ptr: *mut Cpu) -> Self {
+        // SAFETY: the running machine and CPU, borrowed for the copy.
         let machine = unsafe { machine::get(cpu_ptr) };
+        // SAFETY: as above.
         let cpu = unsafe { &*cpu_ptr };
         Self {
             r: cpu.r,
@@ -241,7 +265,10 @@ impl Snapshot {
     }
 
     fn restore(&self, cpu_ptr: *mut Cpu) {
+        // SAFETY: the running machine and CPU, borrowed until the state is
+        // back.
         let machine = unsafe { machine::get(cpu_ptr) };
+        // SAFETY: as above.
         let cpu = unsafe { &mut *cpu_ptr };
         machine.banks.set_cpsr(cpu, self.cpsr, 0xF);
         cpu.r = self.r;
@@ -265,19 +292,25 @@ fn start_thread(cpu_ptr: *mut Cpu, context: u32) -> u64 {
             wait_for_baton(token);
             let cpu = cpu_address as *mut Cpu;
             restore(cpu, context);
+            // SAFETY: this thread holds the baton, so `cpu` is the running CPU; the
+            // borrow ends before the thread function runs.
             let machine = unsafe { machine::get(cpu) };
             let cpsr = machine.read32(context);
             let entry = machine.read32(context + CONTEXT_PC).wrapping_sub(4);
             let thumb = u32::from(cpsr & PSR_THUMB != 0);
             // The thread function returns to `lr` (OS_ExitThread).
+            // SAFETY: the running CPU, with no reference to it live.
             let exit = unsafe { (*cpu).r[14] };
             machine::call_any(cpu, entry | thumb);
             machine::call_any(cpu, exit);
+            // SAFETY: the thread's code has returned, so nothing else borrows the
+            // machine.
             unsafe { machine::get(cpu) }.stop(&format!(
                 "thread with context 0x{context:08X} returned past its exit routine"
             ));
         });
     if let Err(error) = spawned {
+        // SAFETY: the running machine, borrowed only to stop.
         unsafe { machine::get(cpu_ptr) }.stop(&format!("could not start a host thread: {error}"));
     }
     token

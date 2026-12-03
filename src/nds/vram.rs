@@ -4,6 +4,8 @@
 //! Layout per GBATEK; where banks overlap, the later bank wins instead of
 //! the hardware's mix.
 
+use super::memory::Ram;
+
 /// Offsets of banks A-I in `Vram::banks` (the same as in the LCDC region).
 const BANK_BASE: [usize; 9] = [
     0x0_0000, 0x2_0000, 0x4_0000, 0x6_0000, 0x8_0000, 0x9_0000, 0x9_4000, 0x9_8000, 0xA_0000,
@@ -47,7 +49,7 @@ fn region_size(region: Region) -> usize {
 }
 
 pub struct Vram {
-    pub banks: Vec<u8>,
+    pub banks: Ram,
     /// VRAMCNT_A..I.
     pub control: [u8; 9],
     /// For each region, the bank offset of every UNIT-sized piece.
@@ -162,7 +164,7 @@ impl WideCapture {
 impl Vram {
     pub fn new() -> Self {
         let mut vram = Self {
-            banks: vec![0; TOTAL],
+            banks: Ram::zeroed(TOTAL),
             control: [0; 9],
             maps: std::array::from_fn(|_| Vec::new()),
             wide_captures: Vec::new(),

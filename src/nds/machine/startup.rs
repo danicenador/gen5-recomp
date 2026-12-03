@@ -116,6 +116,8 @@ impl Hooks {
 /// whether the call was handled.
 pub(super) fn startup_call(cpu: *mut Cpu, target: u32) -> bool {
     let action = {
+        // SAFETY: the running machine; the borrow ends before the hook's callee
+        // runs.
         let machine = unsafe { machine(cpu) };
         let startup = &mut machine.startup;
         let address = target & !1;
@@ -127,6 +129,7 @@ pub(super) fn startup_call(cpu: *mut Cpu, target: u32) -> bool {
         let Some(hooks) = startup.hooks else {
             return false;
         };
+        // SAFETY: the running CPU, with no reference to it live.
         let r = unsafe { (*cpu).r };
         if address == hooks.tick && machine.read32(r[3] + 0x19c) != 0 {
             // Save validation can require a dialog before Select is reached.
@@ -161,11 +164,14 @@ pub(super) fn startup_call(cpu: *mut Cpu, target: u32) -> bool {
     let Some((callee, args, boot)) = action else {
         return false;
     };
+    // SAFETY: the running CPU, with no reference to it live.
     let lr = unsafe { (*cpu).r[14] };
+    // SAFETY: the running CPU, with no reference to it live.
     unsafe {
         (&mut (*cpu).r)[..3].copy_from_slice(&args);
     }
     call_any(cpu, callee | 1);
+    // SAFETY: the running CPU, with no reference to it live.
     unsafe {
         (*cpu).r[14] = lr;
         if boot {
