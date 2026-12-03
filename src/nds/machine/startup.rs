@@ -1,9 +1,39 @@
 //! Optional one-shot startup through the game's validated Continue menu.
+//!
+//! This is the one part of the machine written for particular games: it
+//! knows where English Black 2 and White 2 keep their start menu's code
+//! and work structure, checks that code is there, and otherwise does
+//! nothing.
+
+use super::{Cpu, call_any, machine};
 use crate::recomp::{
     analysis::decode_at,
     arm::Op,
     program::{ModuleId, Program},
 };
+
+/// The start through the Continue menu, while it is under way.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Continue {
+    /// The menu's hooks, until the menu has been driven or given up on.
+    hooks: Option<Hooks>,
+    /// Keep the validated Continue menu hidden through its fade and teardown.
+    finish: Option<u32>,
+}
+
+impl Continue {
+    pub(super) fn new(hooks: Option<Hooks>) -> Self {
+        Self {
+            hooks,
+            finish: None,
+        }
+    }
+
+    /// Whether the start is under way, so frames stay blank.
+    pub(super) fn active(&self) -> bool {
+        self.hooks.is_some() || self.finish.is_some()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Hooks {
@@ -80,6 +110,69 @@ impl Hooks {
             select_word: menu.u32_at(menu.base + 0xed0)?,
         })
     }
+}
+
+/// Drive the start menu when the call to `target` is one of its hooks;
+/// whether the call was handled.
+pub(super) fn startup_call(cpu: *mut Cpu, target: u32) -> bool {
+    let action = {
+        let machine = unsafe { machine(cpu) };
+        let startup = &mut machine.startup;
+        let address = target & !1;
+        if startup.finish == Some(address) {
+            // The menu has finished fading out and freeing its display state.
+            // Let its normal exit callback queue the saved game's field event.
+            startup.finish = None;
+        }
+        let Some(hooks) = startup.hooks else {
+            return false;
+        };
+        let r = unsafe { (*cpu).r };
+        if address == hooks.tick && machine.read32(r[3] + 0x19c) != 0 {
+            // Save validation can require a dialog before Select is reached.
+            // Reveal the original UI immediately so the player can respond.
+            machine.startup.hooks = None;
+            return false;
+        }
+        if address == hooks.boot && machine.read32(r[1]) == 0 {
+            // The resident boot process idles while the normal start menu
+            // loads and validates the save, without queuing logos/title.
+            machine.write32(r[1], 4);
+            Some((hooks.queue, [162, hooks.menu, 0], true))
+        } else if address == hooks.select {
+            machine.startup.hooks = None;
+            let work = r[0];
+            if machine.read32(address) != hooks.select_word
+                || machine.read8(work + 0x170) != 0 // ITEM_CONTINUE
+                || machine.read32(work + 0x19c) != 0
+            // broken save blocks
+            {
+                return false;
+            }
+            machine.write8(work + 0x17a, 0); // selection: Continue
+            machine.write8(work + 0x17b, 0); // cleanup starts at FREE_BEGIN
+            machine.write8(work + 0x17d, 1); // start with wireless C-Gear off
+            machine.startup.finish = Some(hooks.finish);
+            Some((hooks.wipe_out, [work, 1, 0], false))
+        } else {
+            None
+        }
+    };
+    let Some((callee, args, boot)) = action else {
+        return false;
+    };
+    let lr = unsafe { (*cpu).r[14] };
+    unsafe {
+        (&mut (*cpu).r)[..3].copy_from_slice(&args);
+    }
+    call_any(cpu, callee | 1);
+    unsafe {
+        (*cpu).r[14] = lr;
+        if boot {
+            (*cpu).r[0] = 0;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
