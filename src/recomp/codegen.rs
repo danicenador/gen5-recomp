@@ -6,7 +6,9 @@
 //! `gen5rt.h`. Conventions:
 //!
 //! - A call sets `lr` and calls the callee's C function directly when the
-//!   callee is known, or `rt_call` otherwise. A return is a C `return`.
+//!   callee is known, or `rt_call` otherwise. A return is a C `return`,
+//!   through `RT_RETURN`, which checks that sp is back at its entry value,
+//!   except after runtime routines that switch threads or modes.
 //! - An overlay function starts by checking that RAM still holds the bytes
 //!   it was compiled from, and otherwise goes through `rt_call`.
 //! - Tail calls call the target and return.
@@ -18,6 +20,7 @@ use super::arm::{
     Addressing, BlockMode, Cond, CoprocOp, DpOp, Instruction, MemSize, Offset, Op, Operand, PC,
     Reg, SatOp, ShiftAmount, ShiftKind, SignedMulOp,
 };
+use super::hle::Hle;
 use super::program::{Module, ModuleId, Program, Resolution};
 use crate::Result;
 use std::collections::BTreeSet;
@@ -124,29 +127,38 @@ pub fn generate(program: &Program, analysis: &Analysis, out_dir: &Path) -> Resul
 
 /// Translate one function to C.
 pub fn emit_function(analysis: &Analysis, module: &Module, function: &Function) -> String {
+    let name = function_name(function.key());
     if let Some(hle) = super::hle::detect(module, function.address, function.thumb) {
         return format!(
-            "void {}(Cpu *cpu) {{\n    /* {hle:?}: implemented by the runtime. */\n    rt_hle(cpu, {});\n}}\n",
-            function_name(function.key()),
+            "void {name}(Cpu *cpu) {{\n    /* {hle:?}: implemented by the runtime. */\n    rt_hle(cpu, {});\n}}\n",
             hle as u32
         );
     }
-    let instructions: Vec<&Instruction> = function.instructions.values().collect();
-    let mut labels: BTreeSet<u32> = BTreeSet::new();
-    let mut body = String::new();
-    if super::hle::observes_options(module, function.address, function.thumb) {
-        body.push_str("    /* Observe Options input without replacing the game menu. */\n    rt_hle(cpu, 4);\n");
-    }
+    // Returns check that sp is back where it was on entry, except in code
+    // inside its caller's frame (a shared epilogue), which moves sp itself.
+    let ret = if super::analysis::inside_caller_frame(module, function.address, function.thumb) {
+        "return;".to_owned()
+    } else {
+        format!("RT_RETURN(0x{:08X}u);", function.address)
+    };
     let context = Context {
         analysis,
         module,
         function,
+        ret,
     };
 
+    // Each instruction's code, in address order. Labels are known only once
+    // every branch is translated, so they are placed afterwards.
+    let instructions: Vec<&Instruction> = function.instructions.values().collect();
+    let mut labels: BTreeSet<u32> = BTreeSet::new();
+    let mut chunks: Vec<(u32, String)> = Vec::with_capacity(instructions.len());
     for (index, ins) in instructions.iter().enumerate() {
+        let mut body = String::new();
         let next_emitted = instructions.get(index + 1).map(|next| next.address);
         let _ = writeln!(body, "    /* {:08X}: {ins} */", ins.address);
         if let Some(hle) = super::hle::detect_inline(module, ins.address, ins.thumb) {
+            // The routine switches threads, so sp is not the entry's.
             let _ = writeln!(
                 body,
                 "    /* {hle:?}: implemented by the runtime. */\n    rt_hle(cpu, {});\n    return;",
@@ -165,11 +177,8 @@ pub fn emit_function(analysis: &Analysis, module: &Module, function: &Function) 
             body.push_str(&code);
         }
 
-        if falls_through || ins.cond != Cond::Al {
+        if (falls_through || ins.cond != Cond::Al) && next_emitted != Some(ins.end()) {
             let next = ins.end();
-            if next_emitted == Some(next) {
-                continue;
-            }
             if function.instructions.contains_key(&next) {
                 labels.insert(next);
                 let _ = writeln!(body, "    goto L_{next:08X};");
@@ -179,51 +188,38 @@ pub fn emit_function(analysis: &Analysis, module: &Module, function: &Function) 
                 .find(|call| call.tail && call.from == ins.address && call.target == next)
             {
                 body.push_str(&context.call(call, None));
-                body.push_str("    return;\n");
+                let _ = writeln!(body, "    {}", context.ret);
             } else {
                 let _ = writeln!(
                     body,
-                    "    rt_jump(cpu, 0x{:08X}u, 0x{:08X}u);\n    return;",
+                    "    rt_jump(cpu, 0x{:08X}u, 0x{:08X}u);\n    {}",
                     next | u32::from(function.thumb),
-                    ins.address
+                    ins.address,
+                    context.ret
                 );
             }
         }
+        chunks.push((ins.address, body));
     }
 
-    // Insert labels where they are used, and check sp at returns other than
-    // those after a runtime routine that switches threads or modes.
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "void {}(Cpu *cpu) {{\n    uint32_t *r = cpu->r;\n    const uint32_t entry_sp = r[13];\n    (void)r;\n    (void)entry_sp;",
-        function_name(function.key())
+        "void {name}(Cpu *cpu) {{\n    uint32_t *r = cpu->r;\n    const uint32_t entry_sp = r[13];\n    (void)r;\n    (void)entry_sp;"
     );
     out.push_str(&entry_guard(module, function));
-    let checked_return = format!("RT_RETURN(0x{:08X}u);", function.address);
-    // Code inside its caller's frame (a shared epilogue) moves sp itself.
-    let epilogue = super::analysis::inside_caller_frame(module, function.address, function.thumb);
-    let mut previous = "";
-    for line in body.lines() {
-        let unchecked =
-            epilogue || previous.contains("rt_hle(") || previous.contains("rt_exception_return(");
-        previous = line;
-        let line = if unchecked {
-            line.to_owned()
-        } else {
-            line.replace("return;", &checked_return)
-        };
-        if let Some(rest) = line.strip_prefix("    /* ")
-            && let Some(address) = rest
-                .get(..8)
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            && labels.contains(&address)
-            && rest.as_bytes().get(8) == Some(&b':')
-        {
+    if super::hle::observes_options(module, function.address, function.thumb) {
+        let _ = writeln!(
+            out,
+            "    /* Observe Options input without replacing the game menu. */\n    rt_hle(cpu, {});",
+            Hle::OptionsInput as u32
+        );
+    }
+    for (address, body) in chunks {
+        if labels.contains(&address) {
             let _ = writeln!(out, "L_{address:08X}:;");
         }
-        out.push_str(&line);
-        out.push('\n');
+        out.push_str(&body);
     }
     out.push_str("}\n");
     out
@@ -298,13 +294,14 @@ impl Context<'_> {
             let _ = writeln!(code, "    goto L_{target:08X};");
         } else if let Some(call) = self.tail_call_at(ins.address) {
             code.push_str(&self.call(call, None));
-            code.push_str("    return;\n");
+            let _ = writeln!(code, "    {}", self.ret);
         } else {
             let _ = writeln!(
                 code,
-                "    rt_jump(cpu, {}, {});\n    return;",
+                "    rt_jump(cpu, {}, {});\n    {}",
                 hex(target | u32::from(ins.thumb)),
-                hex(ins.address)
+                hex(ins.address),
+                self.ret
             );
         }
     }
@@ -314,6 +311,8 @@ struct Context<'a> {
     analysis: &'a Analysis,
     module: &'a Module,
     function: &'a Function,
+    /// The statement that returns to the caller.
+    ret: String,
 }
 
 fn condition(cond: Cond) -> &'static str {
@@ -480,6 +479,7 @@ impl Context<'_> {
                     true
                 } else if rd == PC {
                     if set_flags {
+                        // The mode changes, and sp with it.
                         code.push_str("    rt_exception_return(cpu, res);\n    return;\n");
                         false
                     } else if ins.thumb {
@@ -788,9 +788,10 @@ impl Context<'_> {
             Op::Coprocessor { .. } | Op::Breakpoint { .. } | Op::Undefined => {
                 let _ = writeln!(
                     code,
-                    "    rt_undefined(cpu, {}, {});\n    return;",
+                    "    rt_undefined(cpu, {}, {});\n    {}",
                     hex(ins.address),
-                    hex(ins.raw)
+                    hex(ins.raw),
+                    self.ret
                 );
                 false
             }
@@ -886,18 +887,19 @@ impl Context<'_> {
                         hex(ins.address)
                     ),
                 };
-                let _ = writeln!(code, "    case {}: {jump} return;", hex(target));
+                let _ = writeln!(code, "    case {}: {jump} {}", hex(target), self.ret);
             }
             let _ = writeln!(
                 code,
-                "    default: rt_jump(cpu, {value}, {}); return;\n    }}",
-                hex(ins.address)
+                "    default: rt_jump(cpu, {value}, {}); {}\n    }}",
+                hex(ins.address),
+                self.ret
             );
             false
         } else if let Some(call) = self.tail_call_at(ins.address) {
             let _ = writeln!(code, "    (void){value};");
             code.push_str(&self.call(call, None));
-            code.push_str("    return;\n");
+            let _ = writeln!(code, "    {}", self.ret);
             false
         } else if let Some(&(_, continuation)) = function
             .calls_with_return
@@ -918,12 +920,13 @@ impl Context<'_> {
         } else if function.indirect_jumps.contains(&ins.address) {
             let _ = writeln!(
                 code,
-                "    rt_jump(cpu, {value}, {});\n    return;",
-                hex(ins.address)
+                "    rt_jump(cpu, {value}, {});\n    {}",
+                hex(ins.address),
+                self.ret
             );
             false
         } else {
-            let _ = writeln!(code, "    (void){value};\n    return;");
+            let _ = writeln!(code, "    (void){value};\n    {}", self.ret);
             false
         }
     }
@@ -1095,6 +1098,7 @@ impl Context<'_> {
             }
             if regs & (1 << 15) != 0 {
                 if user {
+                    // The mode changes, and sp with it.
                     code.push_str("    rt_exception_return(cpu, v15);\n    return;\n");
                     continues = false;
                 } else {

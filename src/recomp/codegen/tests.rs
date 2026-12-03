@@ -41,18 +41,8 @@ fn run(name: &str, code: &[u8], thumb: bool, setup: &str) -> Option<HashMap<Stri
     run_in(ModuleId::Main, name, code, thumb, setup)
 }
 
-/// `run` with the code in module `id` (an overlay gets an entry guard).
-fn run_in(
-    id: ModuleId,
-    name: &str,
-    code: &[u8],
-    thumb: bool,
-    setup: &str,
-) -> Option<HashMap<String, u32>> {
-    if Command::new("gcc").arg("--version").output().is_err() {
-        eprintln!("gcc not found; skipping codegen execution test");
-        return None;
-    }
+/// The C for the function at BASE in module `id`.
+fn emit_at(id: ModuleId, code: &[u8], thumb: bool) -> String {
     let program = Program {
         entry: BASE,
         modules: vec![Module {
@@ -72,7 +62,26 @@ fn run_in(
         functions: BTreeMap::from([(key, function)]),
         ..Analysis::default()
     };
-    let source = emit_function(&analysis, &program.modules[0], &analysis.functions[&key]);
+    emit_function(&analysis, &program.modules[0], &analysis.functions[&key])
+}
+
+/// `run` with the code in module `id` (an overlay gets an entry guard).
+fn run_in(
+    id: ModuleId,
+    name: &str,
+    code: &[u8],
+    thumb: bool,
+    setup: &str,
+) -> Option<HashMap<String, u32>> {
+    if Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("gcc not found; skipping codegen execution test");
+        return None;
+    }
+    let source = emit_at(id, code, thumb);
+    let key = FunctionKey {
+        module: id,
+        address: BASE,
+    };
     let bytes: Vec<String> = code.iter().map(u8::to_string).collect();
     let main = format!(
         "#include \"gen5rt.h\"\n{HARNESS}\n{source}\n\
@@ -357,4 +366,29 @@ fn overlay_function_runs_only_while_ram_holds_its_code() {
     let setup = "r[0] = 7; uint32_t w = 0xE3A00002; memcpy(ram, &w, 4);";
     let s = run("guard_main", &arm(&[0xE3A0_0001, BX_LR]), false, setup).unwrap();
     assert_eq!(s["r0"], 1);
+}
+
+#[test]
+fn returns_check_sp_except_after_a_mode_change() {
+    // loop: subs r0, r0, #1 ; bne loop ; bx lr
+    let source = emit_at(
+        ModuleId::Main,
+        &arm(&[0xE250_0001, 0x1AFF_FFFD, BX_LR]),
+        false,
+    );
+    assert!(
+        source.contains("    (void)entry_sp;\nL_02000000:;\n    /* 02000000: "),
+        "the loop's label goes before its first instruction:\n{source}"
+    );
+    assert_eq!(source.matches("L_02000000:;").count(), 1, "{source}");
+    assert!(source.contains("RT_RETURN(0x02000000u);"), "{source}");
+    assert!(!source.contains("    return;"), "{source}");
+
+    // movs pc, lr: an exception return changes mode, and sp with it.
+    let source = emit_at(ModuleId::Main, &arm(&[0xE1B0_F00E]), false);
+    assert!(
+        source.contains("rt_exception_return(cpu, res);\n    return;"),
+        "{source}"
+    );
+    assert!(!source.contains("RT_RETURN"), "{source}");
 }
