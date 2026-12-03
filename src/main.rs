@@ -40,9 +40,8 @@ fn run() -> Result<(), String> {
         println!("{}", help?);
         return Ok(());
     }
-    if matches!(args.first().map(String::as_str), Some("run" | "boot"))
-        && !gen5::runtime::reset::is_worker()
-    {
+    let vars = gen5::env::load()?;
+    if matches!(args.first().map(String::as_str), Some("run" | "boot")) && !vars.runtime_worker {
         return gen5::runtime::reset::supervise(&args);
     }
     match args.first().map(String::as_str) {
@@ -97,10 +96,11 @@ fn run() -> Result<(), String> {
                 .unwrap_or(60);
             // GEN5_INPUT=first-last:button+button,... holds buttons over frame
             // ranges, for scripted runs.
-            let mut script = std::env::var("GEN5_INPUT")
-                .map(|spec| parse_input_script(&spec))
-                .unwrap_or(Ok(Vec::new()))?;
-            let input_file = std::env::var_os("GEN5_INPUT_FILE").map(PathBuf::from);
+            let mut script = match &vars.input {
+                Some(spec) => parse_input_script(spec)?,
+                None => Vec::new(),
+            };
+            let input_file = vars.input_file.clone();
             let mut input_text = String::new();
             if let Some(path) = &input_file {
                 input_text = std::fs::read_to_string(path).map_err(|error| {
@@ -108,16 +108,11 @@ fn run() -> Result<(), String> {
                 })?;
                 script = parse_input_file(&input_text)?;
             }
-            let touch_script = std::env::var("GEN5_TOUCH")
-                .map(|spec| parse_touch_script(&spec))
-                .unwrap_or(Ok(Vec::new()))?;
-            let screenshot_every = std::env::var("GEN5_SCREEN_EVERY")
-                .map(|value| {
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| "invalid GEN5_SCREEN_EVERY".to_owned())
-                })
-                .unwrap_or(Ok(30))?;
+            let touch_script = match &vars.touch {
+                Some(spec) => parse_touch_script(spec)?,
+                None => Vec::new(),
+            };
+            let screenshot_every = vars.screen_every.unwrap_or(30);
             let input = std::sync::Arc::new(gen5::nds::input::Input::default());
             input.set_buttons(
                 script
@@ -133,20 +128,16 @@ fn run() -> Result<(), String> {
                     .map(|(_, point)| *point),
             );
             let scripted = input.clone();
-            let fps = std::env::var("GEN5_BOOT_FPS")
-                .map(|value| {
-                    value
-                        .parse::<u32>()
-                        .map_err(|_| "invalid GEN5_BOOT_FPS".to_owned())
-                })
-                .unwrap_or(Ok(0))?;
+            let fps = vars.boot_fps.unwrap_or(0);
             let interval =
                 (fps != 0).then(|| std::time::Duration::from_secs_f64(1.0 / f64::from(fps)));
             let mut next = std::time::Instant::now();
             // GEN5_AUDIO_WAV: record the mixed sound of a headless run.
-            let audio = std::env::var_os("GEN5_AUDIO_WAV")
+            let audio = vars
+                .audio_wav
+                .as_ref()
                 .map(|path| -> Result<_, String> {
-                    let writer = gen5::runtime::audio::WavWriter::create(Path::new(&path))
+                    let writer = gen5::runtime::audio::WavWriter::create(path)
                         .map_err(|error| format!("could not create audio file: {error}"))?;
                     Ok((
                         std::sync::Arc::new(gen5::nds::sound::AudioQueue::default()),
@@ -208,19 +199,16 @@ fn run() -> Result<(), String> {
             let directory = rest.get(1).map(std::path::PathBuf::from);
             // GEN5_SCALE: screenshots at a multiple of the DS resolution,
             // drawn by the GPU renderer.
-            let resolution = std::env::var("GEN5_RESOLUTION")
-                .ok()
-                .map(|value| gen5::runtime::settings::Resolution::parse(&value))
-                .transpose()?;
-            let scale = resolution.map_or_else(scale_from_env, |resolution| {
-                Ok(resolution.height.div_ceil(192).clamp(1, 8))
-            })?;
+            let resolution = vars.resolution;
+            let scale = resolution.map_or(vars.scale.unwrap_or(1), |resolution| {
+                resolution.height.div_ceil(192).clamp(1, 8)
+            });
             let mut gpu: Option<gen5::runtime::scaled::Headless> = None;
             // GEN5_INTERP_SHOTS=1: when a frame shows a new 3D list, also
             // save the frame before it drawn half way to that list
             // (`frame-NNNNN-half.png`), as the window's 3D interpolation
             // draws it, to find polygons that tear or stay behind.
-            let interp_shots = std::env::var("GEN5_INTERP_SHOTS").is_ok_and(|value| value == "1");
+            let interp_shots = vars.interp_shots;
             let mut shown: Option<gen5::nds::gpu2d::ScaledFrame> = None;
             let on_frame = directory.map(|directory| {
                 Box::new(move |number: u64, frame: &gen5::nds::gpu2d::Frame, _| {
@@ -304,16 +292,9 @@ fn run() -> Result<(), String> {
                 Path::new(&args[1]),
                 &rom,
                 gen5::nds::machine::Options {
-                    auto_continue: std::env::var("GEN5_AUTO_CONTINUE")
-                        .is_ok_and(|value| value == "1"),
+                    auto_continue: vars.auto_continue.unwrap_or(false),
                     max_frames,
-                    seconds: std::env::var("GEN5_BOOT_SECONDS")
-                        .map(|value| {
-                            value
-                                .parse::<u64>()
-                                .map_err(|_| "invalid GEN5_BOOT_SECONDS".to_owned())
-                        })
-                        .unwrap_or(Ok(20))?,
+                    seconds: vars.boot_seconds.unwrap_or(20),
                     on_frame,
                     render_every: screenshot_every,
                     on_vblank,
@@ -323,18 +304,12 @@ fn run() -> Result<(), String> {
                     gpu: resolution.is_some(),
                     // GEN5_WIDESCREEN=1: 16:9 top-screen screenshots.
                     widescreen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                        widescreen_from_env(),
+                        vars.widescreen.unwrap_or(false),
                     )),
                     // GEN5_SPEED=N: fast-forward at N times the game speed,
                     // with sound and key repeat counted at normal speed.
-                    speed: std::env::var("GEN5_SPEED")
-                        .ok()
-                        .map(|value| {
-                            value
-                                .parse::<u32>()
-                                .map_err(|_| "invalid GEN5_SPEED".to_owned())
-                        })
-                        .transpose()?
+                    speed: vars
+                        .speed
                         .map(|factor| std::sync::Arc::new(gen5::nds::speed::Speed::fixed(factor))),
                     real_time: false,
                     overlays: None,
@@ -349,25 +324,21 @@ fn run() -> Result<(), String> {
             let mut settings = Settings::load(&settings_path)?;
             // Flags and environment variables below apply to this launch only.
             let saved = settings.clone();
-            if let Ok(value) = std::env::var("GEN5_RESOLUTION") {
-                settings.resolution = Some(gen5::runtime::settings::Resolution::parse(&value)?);
+            if let Some(resolution) = vars.resolution {
+                settings.resolution = Some(resolution);
                 settings.scale = None;
             }
-            if std::env::var_os("GEN5_AUTO_CONTINUE").is_some() {
-                settings.auto_continue =
-                    std::env::var("GEN5_AUTO_CONTINUE").is_ok_and(|value| value == "1");
+            if let Some(auto_continue) = vars.auto_continue {
+                settings.auto_continue = auto_continue;
             }
             let mut scale = settings.scale;
             let mut explicit_scale = false;
             let mut fps = None;
             let mut layout = settings.layout;
             let mut chosen_layout = None;
-            let mut widescreen = settings.widescreen;
-            if std::env::var_os("GEN5_WIDESCREEN").is_some() {
-                widescreen = widescreen_from_env();
-            }
-            if std::env::var_os("GEN5_SCALE").is_some() {
-                scale = Some(scale_from_env()?);
+            let mut widescreen = vars.widescreen.unwrap_or(settings.widescreen);
+            if vars.scale.is_some() {
+                scale = vars.scale;
                 settings.resolution = None;
             }
             for value in rest {
@@ -412,22 +383,15 @@ fn run() -> Result<(), String> {
                     ));
                 }
             }
-            if chosen_layout == Some(Layout::Single)
-                && !explicit_scale
-                && std::env::var_os("GEN5_SCALE").is_none()
-            {
+            if chosen_layout == Some(Layout::Single) && !explicit_scale && vars.scale.is_none() {
                 scale = None;
             }
             settings.scale = scale;
             settings.layout = layout;
             settings.widescreen = widescreen;
-            let fps = match fps {
+            // A --fps flag wins over GEN5_FPS.
+            let fps = match fps.or(vars.fps) {
                 Some(fps) => {
-                    settings.interpolate = fps.interpolates();
-                    fps
-                }
-                None if std::env::var_os("GEN5_FPS").is_some() => {
-                    let fps = fps_from_env()?;
                     settings.interpolate = fps.interpolates();
                     fps
                 }
@@ -688,20 +652,6 @@ fn install_command(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// GEN5_WIDESCREEN=1: draw the top screen 16:9.
-fn widescreen_from_env() -> bool {
-    std::env::var("GEN5_WIDESCREEN").is_ok_and(|value| value == "1")
-}
-
-/// GEN5_SCALE: the resolution multiple to draw at (default 1).
-fn scale_from_env() -> Result<u32, String> {
-    match std::env::var("GEN5_SCALE") {
-        Ok(value) => parse_scale(&value)
-            .ok_or_else(|| format!("invalid GEN5_SCALE {value}: expected 1 to {MAX_SCALE}")),
-        Err(_) => Ok(1),
-    }
-}
-
 /// The scale a `run` argument gives, as `--scale=N` or a bare `N`; `None`
 /// for any other option, so a mistyped one is reported as unknown.
 fn scale_argument(value: &str) -> Option<&str> {
@@ -715,15 +665,6 @@ fn parse_scale(text: &str) -> Option<u32> {
     text.parse()
         .ok()
         .filter(|scale| (1..=MAX_SCALE).contains(scale))
-}
-
-/// GEN5_FPS: how often the game window draws (default `ds`, once per game
-/// frame); `display`, `uncapped` or a number interpolate 3D in between.
-fn fps_from_env() -> Result<gen5::runtime::pacing::Fps, String> {
-    match std::env::var("GEN5_FPS") {
-        Ok(value) => gen5::runtime::pacing::Fps::parse(&value),
-        Err(_) => Ok(gen5::runtime::pacing::Fps::Ds),
-    }
 }
 
 fn parse_input_file(text: &str) -> Result<Vec<(std::ops::RangeInclusive<u64>, u32)>, String> {

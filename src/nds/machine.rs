@@ -612,10 +612,8 @@ impl Machine {
         // GEN5_3D_TRACE=first[-last][:path] describes the 3D lists started
         // after those frames: every polygon, whether it was kept, and box
         // tests. A range writes one file per list, with the frame appended.
-        if let Ok(spec) = std::env::var("GEN5_3D_TRACE") {
-            let (frames, path) = spec.split_once(':').unwrap_or((&spec, "3d-trace.txt"));
-            let (first, last) = frames.split_once('-').unwrap_or((frames, frames));
-            let (first, last) = (first.parse().unwrap_or(0), last.parse().unwrap_or(0));
+        if let Some(crate::env::Trace3d { first, last, path }) = &crate::env::get().trace_3d {
+            let (first, last) = (*first, *last);
             if (first..=last).contains(&self.presented) {
                 self.io.geometry.trace_next = true;
             }
@@ -653,9 +651,11 @@ impl Machine {
                     );
                 }
                 let path = if first == last {
-                    path.to_owned()
+                    path.clone()
                 } else {
-                    format!("{path}.{}", self.presented)
+                    let mut numbered = path.clone().into_os_string();
+                    numbered.push(format!(".{}", self.presented));
+                    numbered.into()
                 };
                 let _ = std::fs::write(path, text);
             }
@@ -663,10 +663,10 @@ impl Machine {
         // GEN5_STOP_FILE: stop with a report once this file exists, to see
         // what a long-running session is doing.
         if self.presented.is_multiple_of(60)
-            && let Some(path) = std::env::var_os("GEN5_STOP_FILE")
-            && Path::new(&path).exists()
+            && let Some(path) = &crate::env::get().stop_file
+            && path.exists()
         {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             self.finish("stop file found");
         }
         if let Some(on_vblank) = &mut self.options.on_vblank {
@@ -675,15 +675,9 @@ impl Machine {
         self.track_overlays();
         // GEN5_SCREEN_RANGE=first-last:every adds denser screenshots in one
         // stretch of a long run.
-        static RANGE: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
-        let range = RANGE.get_or_init(|| {
-            let spec = std::env::var("GEN5_SCREEN_RANGE").ok()?;
-            let (frames, every) = spec.split_once(':')?;
-            let (first, last) = frames.split_once('-')?;
-            Some((first.parse().ok()?, last.parse().ok()?, every.parse().ok()?))
-        });
-        let in_range = range.is_some_and(|(first, last, every)| {
-            (first..=last).contains(&self.presented) && self.presented.is_multiple_of(every.max(1))
+        let in_range = crate::env::get().screen_range.is_some_and(|range| {
+            (range.first..=range.last).contains(&self.presented)
+                && self.presented.is_multiple_of(range.every.max(1))
         });
         // Fast-forwarding in a window, only about one frame per DS frame
         // of real time is shown.
@@ -1692,25 +1686,15 @@ impl Machine {
             let _ = writeln!(report, "  {line}");
         }
         // GEN5_DUMP=address:length[,address:length...] dumps memory words.
-        if let Ok(spec) = std::env::var("GEN5_DUMP") {
-            for range in spec.split(',') {
-                let parse =
-                    |text: &str| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
-                let Some((start, length)) = range
-                    .split_once(':')
-                    .and_then(|(start, length)| Some((parse(start)?, parse(length)?)))
-                else {
-                    continue;
-                };
-                let _ = writeln!(report, "memory 0x{start:08X}:");
-                for row in (0..length).step_by(16) {
-                    let _ = write!(report, "  {:08X}:", start + row);
-                    for word in (row..(row + 16).min(length)).step_by(4) {
-                        let value = self.read32(start + word);
-                        let _ = write!(report, " {value:08X}");
-                    }
-                    report.push('\n');
+        for &(start, length) in &crate::env::get().dump {
+            let _ = writeln!(report, "memory 0x{start:08X}:");
+            for row in (0..length).step_by(16) {
+                let _ = write!(report, "  {:08X}:", start + row);
+                for word in (row..(row + 16).min(length)).step_by(4) {
+                    let value = self.read32(start + word);
+                    let _ = write!(report, " {value:08X}");
                 }
+                report.push('\n');
             }
         }
         print!("{report}");
@@ -2297,7 +2281,7 @@ extern "C" fn host_stack_mismatch(cpu: *mut Cpu, function: u32, entry_sp: u32) {
         entry_sp,
         sp,
     });
-    if std::env::var_os("GEN5_CHECK_SP").is_some() {
+    if crate::env::get().check_sp {
         machine.stop(&format!(
             "function 0x{function:08X} returned with sp 0x{sp:08X}, called with 0x{entry_sp:08X}"
         ));
@@ -2365,9 +2349,11 @@ fn overlay_signatures(overlays: &HashMap<u16, (u32, Vec<u8>)>) -> Vec<(u16, Vec<
 }
 
 pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
+    let vars = crate::env::get();
     // Keep test playthroughs independent of the player's save and firmware.
-    let state_root = std::env::var_os("GEN5_STATE_DIR")
-        .map(std::path::PathBuf::from)
+    let state_root = vars
+        .state_dir
+        .clone()
         .unwrap_or_else(|| cache_root.to_owned());
     fs::create_dir_all(&state_root).map_err(|error| {
         format!(
@@ -2376,8 +2362,8 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         )
     })?;
     let mut backup = Backup::open(state_root.join("save.bin"))?;
-    if let Some(root) = std::env::var_os("GEN5_DEBUG_HISTORY") {
-        backup.history = Some(crate::debug::History::open(root.into(), &backup.data)?);
+    if let Some(root) = &vars.debug_history {
+        backup.history = Some(crate::debug::History::open(root.clone(), &backup.data)?);
     }
     let firmware = Firmware::open(state_root.join("firmware.bin"))?;
     if backup.history.is_some() {
@@ -2395,10 +2381,25 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         .map_err(|error| format!("could not read ROM header (re-run `import`): {error}"))?;
     let program = Program::load(&code_dir)?;
     let startup = (options.auto_continue
-        && !crate::runtime::reset::is_soft_restart()
+        && !vars.soft_restart
         && backup.data.iter().any(|&byte| byte != 0xff))
     .then(|| super::startup::Hooks::find(&program))
     .flatten();
+
+    let create = |path: &Path| {
+        fs::File::create(path)
+            .map_err(|error| format!("could not create '{}': {error}", path.display()))
+    };
+    let profile = match &vars.profile {
+        Some(path) => {
+            let mut file = create(path)?;
+            file.write_all(b"frame,game,3d,2d,capture,sound,polygons\n")
+                .map_err(|error| format!("could not write '{}': {error}", path.display()))?;
+            Some(file)
+        }
+        None => None,
+    };
+    let overlay_log = vars.overlay_log.as_deref().map(create).transpose()?;
 
     let library_path = cache_root
         .join("recomp")
@@ -2502,16 +2503,9 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         options,
         presented: 0,
         timing: FrameTiming::default(),
-        profile: std::env::var_os("GEN5_PROFILE").and_then(|path| {
-            let mut file = fs::File::create(path).ok()?;
-            file.write_all(b"frame,game,3d,2d,capture,sound,polygons\n")
-                .ok()?;
-            Some(file)
-        }),
-        force_gpu: std::env::var("GEN5_GPU").is_ok_and(|value| value == "1"),
-        sp_limit: std::env::var("GEN5_SP_LIMIT")
-            .ok()
-            .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()),
+        profile,
+        force_gpu: vars.gpu,
+        sp_limit: vars.sp_limit,
         loaded: Vec::new(),
         signatures: Vec::new(),
         field_menu,
@@ -2520,8 +2514,7 @@ pub fn boot(cache_root: &Path, rom: &Path, options: Options) -> Result<()> {
         bottom: BottomScreen::default(),
         startup,
         startup_finish: None,
-        overlay_log: std::env::var_os("GEN5_OVERLAY_LOG")
-            .and_then(|path| fs::File::create(path).ok()),
+        overlay_log,
         _library: library,
     });
 

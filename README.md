@@ -58,6 +58,8 @@ the keys.
   and checkpoints, replays and diagnostic variables.
 - [Launcher interface](docs/launcher.md): the JSON commands a launcher uses
   to install, update and run games.
+- [Environment variables](docs/environment.md): every `GEN5_*` variable,
+  what it does and the values it takes.
 
 ## Roadmap
 

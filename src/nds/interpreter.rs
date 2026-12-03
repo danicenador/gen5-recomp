@@ -153,13 +153,15 @@ fn trace(cpu_ptr: *mut Cpu, ins: &Instruction) {
     type Trace = Option<(u64, Mutex<(std::io::BufWriter<std::fs::File>, u32)>)>;
     static TRACE: std::sync::OnceLock<Trace> = std::sync::OnceLock::new();
     let Some((from, out)) = TRACE.get_or_init(|| {
-        let spec = std::env::var("GEN5_INTERP_TRACE").ok()?;
-        let (frame, path) = spec.split_once(':')?;
-        let file = std::fs::File::create(path).ok()?;
-        Some((
-            frame.parse().ok()?,
-            Mutex::new((std::io::BufWriter::new(file), 0)),
-        ))
+        let trace = crate::env::get().interp_trace.as_ref()?;
+        let file = match std::fs::File::create(&trace.path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("could not create '{}': {error}", trace.path.display());
+                return None;
+            }
+        };
+        Some((trace.from, Mutex::new((std::io::BufWriter::new(file), 0))))
     }) else {
         return;
     };

@@ -99,6 +99,8 @@ rendering artifacts remain.
 
 ## Diagnostic variables
 
+[Environment variables](environment.md) lists every variable in one place.
+
 `GEN5_AUDIO_WAV=path` records a headless run's sound as a 16-bit stereo WAV
 at the DS mixer rate. `GEN5_SOUND=off` acknowledges sound commands without
 playing them, to rule sound in or out when diagnosing. `GEN5_STOP_FILE=path`

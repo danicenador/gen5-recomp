@@ -212,8 +212,9 @@ impl Default for Settings {
 
 impl Settings {
     pub fn path(cache: &Path) -> PathBuf {
-        std::env::var_os("GEN5_SETTINGS_FILE")
-            .map(PathBuf::from)
+        crate::env::get()
+            .settings_file
+            .clone()
             .unwrap_or_else(|| cache.join("pc-settings.json"))
     }
 

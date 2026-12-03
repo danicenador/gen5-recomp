@@ -393,7 +393,7 @@ impl Default for Driver {
             now: 0,
             outbox: Vec::new(),
             command_counts: [0; command::COUNT],
-            silent: std::env::var("GEN5_SOUND").is_ok_and(|value| value == "off"),
+            silent: crate::env::get().silent,
         };
         for (index, channel) in driver.channels.iter_mut().enumerate() {
             channel.id = index as u8;

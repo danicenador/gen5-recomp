@@ -34,13 +34,9 @@ pub fn play_recompiled(
     let input = Arc::new(Input::default());
     input.set_gpu_requested(settings.interpolate);
     // GEN5_SPEED=N starts fast-forwarding at N times the game speed.
-    let speed = Arc::new(match std::env::var("GEN5_SPEED") {
-        Ok(value) => Speed::fixed(
-            value
-                .parse()
-                .map_err(|_| format!("invalid GEN5_SPEED: {value}"))?,
-        ),
-        Err(_) => {
+    let speed = Arc::new(match crate::env::get().speed {
+        Some(factor) => Speed::fixed(factor),
+        None => {
             let speed = Speed::default();
             speed.set_factor(settings.speed);
             if settings.fast_forward {

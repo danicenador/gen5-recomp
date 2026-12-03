@@ -4,6 +4,7 @@
 //! Nintendo DS runtime the recompiled code runs on.
 
 pub mod debug;
+pub mod env;
 pub mod formats;
 pub mod importer;
 pub mod install;

@@ -153,8 +153,8 @@ pub fn launch(args: &[String]) -> Result<()> {
     println!("Debug state: {}", slashed(&state));
     let status = Command::new(std::env::current_exe().map_err(io)?)
         .args(forwarded)
-        .env("GEN5_STATE_DIR", &state)
-        .env("GEN5_DEBUG_HISTORY", state.join("history"))
+        .env(crate::env::STATE_DIR.name, &state)
+        .env(crate::env::DEBUG_HISTORY.name, state.join("history"))
         .status()
         .map_err(io)?;
     if !status.success() {

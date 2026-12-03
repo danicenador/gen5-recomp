@@ -6,17 +6,6 @@ use crate::Result;
 use std::process::{Command, ExitStatus};
 
 pub const RESET_EXIT_CODE: i32 = 75;
-const WORKER: &str = "GEN5_RUNTIME_WORKER";
-const SOFT_RESTART: &str = "GEN5_SOFT_RESTART";
-
-pub fn is_worker() -> bool {
-    std::env::var_os(WORKER).is_some()
-}
-
-pub fn is_soft_restart() -> bool {
-    std::env::var(SOFT_RESTART).is_ok_and(|value| value == "1")
-}
-
 pub fn is_reset_command(data: u32) -> bool {
     // OSi_SendToPxi(OS_PXI_COMMAND_RESET): command 0x10 in bits 8..14.
     (data >> 8) & 0x7f == 0x10
@@ -27,8 +16,11 @@ pub fn supervise(args: &[String]) -> Result<()> {
     supervise_with(|restarting| {
         Command::new(&executable)
             .args(args)
-            .env(WORKER, "1")
-            .env(SOFT_RESTART, if restarting { "1" } else { "0" })
+            .env(crate::env::RUNTIME_WORKER.name, "1")
+            .env(
+                crate::env::SOFT_RESTART.name,
+                if restarting { "1" } else { "0" },
+            )
             .status()
             .map_err(|error| format!("could not start game: {error}"))
     })
