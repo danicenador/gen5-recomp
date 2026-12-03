@@ -133,7 +133,7 @@ The bottom screen also follows the scene by itself: it rises in menus played
 on it and in battles while they wait for a command, and drops back on the
 overworld and while a battle plays out. The runtime tells scenes apart by
 the ARM9 overlays in RAM (see `scene_wants_panel` in
-`src/runtime/screen.rs`); a scene has to hold for 100 ms first, so map
+`src/runtime/screen/scene.rs`); a scene has to hold for 100 ms first, so map
 transitions pass unnoticed, and scenes it cannot tell (the title screen)
 leave the bottom screen where it is. A battle's bottom screen shows a Poké
 Ball on BG2 and BG3 while the battle plays out and turns BG1 on whenever it
