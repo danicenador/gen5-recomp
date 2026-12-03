@@ -814,9 +814,8 @@ impl Driver {
             write32(ram, base + 4, alarm.tick);
             write32(ram, base + 0xC, alarm.period);
         }
-        for channel in 0..CHANNEL_COUNT {
-            let control = self.hardware.channels[channel].control;
-            write32(ram, address + WORK_SIZE + channel as u32 * 4, control);
+        for (index, channel) in self.hardware.channels.iter().enumerate() {
+            write32(ram, address + WORK_SIZE + index as u32 * 4, channel.control);
         }
         write32(ram, address + WORK_SIZE + 0x40, WORK_ADDRESS);
         write32(ram, address + WORK_SIZE + 0x44, self.locked);

@@ -87,8 +87,8 @@ fn write_context(cpu_ptr: *mut Cpu, context: u32, r0: u32) {
     let cpsr = machine.banks.cpsr(cpu);
     let svc_sp = machine.banks.banked_sp(cpu, MODE_SVC);
     machine.write32(context, cpsr);
-    for index in 0..15 {
-        let value = if index == 0 { r0 } else { cpu.r[index] };
+    for (index, &register) in cpu.r[..15].iter().enumerate() {
+        let value = if index == 0 { r0 } else { register };
         machine.write32(context + CONTEXT_REGISTERS + 4 * index as u32, value);
     }
     machine.write32(context + CONTEXT_PC, RESUME_PC);
@@ -113,8 +113,8 @@ fn restore(cpu_ptr: *mut Cpu, context: u32) {
     let cpu = unsafe { &mut *cpu_ptr };
     let cpsr = machine.read32(context);
     machine.banks.set_cpsr(cpu, cpsr, 0xF);
-    for index in 0..15 {
-        cpu.r[index] = machine.read32(context + CONTEXT_REGISTERS + 4 * index as u32);
+    for (index, register) in cpu.r[..15].iter_mut().enumerate() {
+        *register = machine.read32(context + CONTEXT_REGISTERS + 4 * index as u32);
     }
     let svc_sp = machine.read32(context + CONTEXT_SVC_SP);
     machine.banks.set_banked_sp(cpu, MODE_SVC, svc_sp);

@@ -1460,8 +1460,8 @@ impl Geometry {
                         ]
                     }
                     0x24 => {
-                        for i in 0..3 {
-                            self.position[i] = signed10(v >> (i * 10)) / 64.0;
+                        for (i, coordinate) in self.position[..3].iter_mut().enumerate() {
+                            *coordinate = signed10(v >> (i * 10)) / 64.0;
                         }
                     }
                     0x25..=0x27 => {
@@ -1475,8 +1475,8 @@ impl Geometry {
                         }
                     }
                     _ => {
-                        for i in 0..3 {
-                            self.position[i] += signed10(v >> (i * 10)) / 4096.0;
+                        for (i, coordinate) in self.position[..3].iter_mut().enumerate() {
+                            *coordinate += signed10(v >> (i * 10)) / 4096.0;
                         }
                     }
                 }
