@@ -1,0 +1,169 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Gen5 Recomp",
+  "repo": "danicenador/gen5-recomp",
+  "inputs": [
+    {
+      "id": "white2",
+      "label": "Your copy of Pokémon White Version 2, English (.nds)",
+      "help": "Only the English version (game code IRDO) works for now.",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["nds"] }],
+      "check": { "ids": ["IRDO"] },
+      "dumps": [{ "name": "USA, Europe", "size": 536870912, "crc32": "777eb04f" }]
+    },
+    {
+      "id": "black2",
+      "label": "Your copy of Pokémon Black Version 2, English (.nds)",
+      "help": "Only the English version (game code IREO) works for now. It is less tested than White 2.",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["nds"] }],
+      "check": { "ids": ["IREO"] },
+      "dumps": [{ "name": "USA, Europe", "size": 536870912, "crc32": "d4427fd1" }]
+    }
+  ],
+  "prepare": {
+    "program": ["gen5.exe"],
+    "args": [
+      "prepare",
+      "--white2={input:white2}",
+      "--black2={input:black2}",
+      "--data-dir={data}/games",
+      "--cc={install}/gcc/ucrt64/bin/gcc.exe"
+    ],
+    "label": "Building the game from your copy (a few minutes)",
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["gen5.exe"],
+    "args": ["run"],
+    "env": { "GEN5_SETTINGS_FILE": "{data}/pc-settings.json" }
+  },
+  "games": [
+    {
+      "id": "white2",
+      "name": "Pokémon White Version 2",
+      "console": "ds",
+      "args": ["--game=white2", "--data-dir={data}/games", "--state-dir={data}/saves/white2"],
+      "inputs": ["white2"],
+      "saves": ["{data}/saves/white2"],
+      "opens": "game"
+    },
+    {
+      "id": "black2",
+      "name": "Pokémon Black Version 2",
+      "console": "ds",
+      "args": ["--game=black2", "--data-dir={data}/games", "--state-dir={data}/saves/black2"],
+      "inputs": ["black2"],
+      "saves": ["{data}/saves/black2"],
+      "opens": "game"
+    }
+  ],
+  "folders": {
+    "game": [{ "path": "{data}/games" }]
+  },
+  "exit_codes": {
+    "3": "This game isn't set up for this version yet. Set it up again on its page."
+  },
+  "system": {
+    "windows": { "version": "10" },
+    "minimum": {
+      "os": "Windows 10 or later, 64-bit",
+      "gpu": "A graphics card with Direct3D 12 or Vulkan drivers",
+      "storage": "About 1.2 GB for each game"
+    }
+  },
+  "config": [{ "id": "main", "format": "json", "file": [{ "path": "{data}/pc-settings.json" }] }],
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "Auto uses your monitor's own size.",
+      "choices": [
+        { "label": "Auto", "set": { "resolution": "null" } },
+        { "label": "1280 x 720", "set": { "resolution/width": "1280", "resolution/height": "720" } },
+        { "label": "1920 x 1080", "set": { "resolution/width": "1920", "resolution/height": "1080" } },
+        { "label": "2560 x 1440", "set": { "resolution/width": "2560", "resolution/height": "1440" } },
+        { "label": "3840 x 2160", "set": { "resolution/width": "3840", "resolution/height": "2160" } }
+      ],
+      "defaults": { "resolution": "null" }
+    },
+    {
+      "id": "widescreen",
+      "label": "Widescreen",
+      "group": "Display",
+      "help": "Shows more of the 3D world at the sides of the top screen.",
+      "choices": [
+        { "label": "On", "set": { "widescreen": "true" } },
+        { "label": "Off (4:3)", "set": { "widescreen": "false" } }
+      ],
+      "defaults": { "widescreen": "true" }
+    },
+    {
+      "id": "layout",
+      "label": "Screen Layout",
+      "group": "Display",
+      "help": "Single hides the bottom screen until it is needed.",
+      "choices": [
+        { "label": "Single", "set": { "layout": "\"Single\"" } },
+        { "label": "Stacked", "set": { "layout": "\"Stacked\"" } },
+        { "label": "Separate windows", "set": { "layout": "\"Split\"" } }
+      ],
+      "defaults": { "layout": "\"Single\"" }
+    },
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "group": "Display",
+      "choices": [
+        { "label": "On", "set": { "fullscreen": "true" } },
+        { "label": "Off", "set": { "fullscreen": "false" } }
+      ],
+      "defaults": { "fullscreen": "true" }
+    },
+    {
+      "id": "interpolate",
+      "label": "3D Interpolation",
+      "group": "Display",
+      "help": "Draws 3D at your monitor's refresh rate. The game's own speed stays the same.",
+      "choices": [
+        { "label": "Off", "set": { "interpolate": "false" } },
+        { "label": "On", "set": { "interpolate": "true" } }
+      ],
+      "defaults": { "interpolate": "false" }
+    },
+    {
+      "id": "bottom",
+      "label": "Bottom Screen",
+      "group": "Gameplay",
+      "help": "In the single layout, Smart raises it by itself in menus and battles.",
+      "choices": [
+        { "label": "Smart", "set": { "smart_bottom": "true" } },
+        { "label": "Manual", "set": { "smart_bottom": "false" } }
+      ],
+      "defaults": { "smart_bottom": "true" },
+      "when": { "layout": "\"Single\"" }
+    },
+    {
+      "id": "speed",
+      "label": "Fast-Forward Speed",
+      "group": "Gameplay",
+      "help": "How fast the game runs while fast-forward is on (Tab or the right trigger).",
+      "slider": { "key": "speed", "min": 2, "max": 8, "step": 1, "format": "%g" },
+      "defaults": { "speed": "3" }
+    },
+    {
+      "id": "continue",
+      "label": "Start in Saved Game",
+      "group": "Gameplay",
+      "help": "Skips the title screen and continues your save.",
+      "choices": [
+        { "label": "Off", "set": { "auto_continue": "false" } },
+        { "label": "On", "set": { "auto_continue": "true" } }
+      ],
+      "defaults": { "auto_continue": "false" }
+    }
+  ]
+}

@@ -186,11 +186,14 @@ fn compile(
     let log_path = object.with_extension("log");
     let log = fs::File::create(&log_path)
         .map_err(|error| format!("could not create '{}': {error}", log_path.display()))?;
+    // Renamed once complete: killing gen5 mid-build must not leave an object
+    // that looks fresh to the next one.
+    let partial = object.with_extension("partial");
     let mut child = Command::new(compiler)
         .args(["-O1", "-fwrapv", "-fno-strict-aliasing", "-c"])
         .arg(source)
         .arg("-o")
-        .arg(object)
+        .arg(&partial)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
@@ -200,8 +203,7 @@ fn compile(
         if cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            // A half-written object must not look fresh to the next build.
-            let _ = fs::remove_file(object);
+            let _ = fs::remove_file(&partial);
             return Ok(false);
         }
         match child.try_wait() {
@@ -211,8 +213,11 @@ fn compile(
         }
     };
     if status.success() {
-        return Ok(true);
+        return fs::rename(&partial, object)
+            .map(|()| true)
+            .map_err(|error| format!("could not write '{}': {error}", object.display()));
     }
+    let _ = fs::remove_file(&partial);
     let _ = fs::remove_file(object);
     Err(format!(
         "{} failed:

@@ -68,6 +68,22 @@ Example:
   gen5 inspect \"roms/Pokemon White Version 2.nds\"",
     },
     Command {
+        name: "prepare",
+        usage: "gen5 prepare [--black2=<rom.nds>] [--white2=<rom.nds>] [--data-dir=<directory>]\n           \
+                [--cc=<c-compiler>]",
+        summary: "Set games up for `run --game`, for a launcher",
+        details: "\
+Installs each game whose ROM is given (English versions only), so that
+`gen5 run --game=black2` or `--game=white2` plays it. Without a ROM it brings
+the games already set up in the directory up to date, from the copies they
+keep. It never asks anything and prints `progress <0-1> <text>` lines.
+docs/launcher.md describes it.
+
+Options:
+  --data-dir=DIR  Where installs go (default .gen5-cache).
+  --cc=PATH       The C compiler (default gcc, MinGW-w64 on Windows).",
+    },
+    Command {
         name: "list",
         usage: "gen5 list <rom.nds> [path-prefix]",
         summary: "List the files in a ROM's NitroFS",
@@ -132,11 +148,13 @@ minutes.",
         name: "run",
         usage: "gen5 run <cache> [rom.nds] [scale] [--fps=ds|display|uncapped|N]\n           \
                 [--split-screens | --single-screen] [--widescreen] [--continue]\n           \
-                [--resolution=WxH]",
+                [--resolution=WxH]\n       gen5 run --game=<black2|white2> [--data-dir=<directory>]\n           \
+                [--state-dir=<directory>] [options]",
         summary: "Play the game in a window",
         details: "\
 The ROM may be left out for a game set up with `gen5 install`, which keeps a
-copy of it.
+copy of it. --game plays a game set up with `gen5 prepare` by its id, from
+--data-dir (default .gen5-cache), with its save in --state-dir.
 
 Options:
   scale             Resolution multiple, 1 to 8 (also --scale=N or

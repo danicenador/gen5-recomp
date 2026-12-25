@@ -8,6 +8,7 @@ pub mod env;
 pub mod formats;
 pub mod importer;
 pub mod install;
+pub mod launcher;
 pub mod nds;
 pub mod recomp;
 pub mod runtime;

@@ -20,6 +20,20 @@ impl Gen5Title {
         }
     }
 
+    /// The short id a launcher names the game by (`white2`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::White => "white",
+            Self::Black2 => "black2",
+            Self::White2 => "white2",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|title| title.id() == id)
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Black => "Pokémon Black Version",

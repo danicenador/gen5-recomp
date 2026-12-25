@@ -1,5 +1,7 @@
 # Gen5 recomp
 
+<a href="https://recomplauncher.com/game/gen5-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 A PC port of Pokémon Generation V by static recompilation: the games' ARM9 code
 is translated to C and runs on a Rust Nintendo DS runtime. Black 2 / White 2 are
 the first game family.
@@ -27,7 +29,8 @@ White are analyzed but untested. Windows is the only platform for now.
 ## Quick start
 
 You need a C compiler on `PATH` (gcc; [MinGW-w64](https://www.mingw-w64.org/)
-on Windows) and a dump of the game. Take `gen5` from a release, or build it
+on Windows) and a dump of the game. Releases bring a compiler in `gcc/`: add
+`--cc=gcc/ucrt64/bin/gcc.exe` to `install`. Take `gen5` from a release, or build it
 with `cargo build --release` (it is then `target/release/gen5`). Install the
 game once, then play:
 
@@ -97,7 +100,8 @@ The source code in this repository is licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option. The license covers this project's own code only, not the games
-it runs or anything generated from them.
+it runs or anything generated from them. The compiler in a release's `gcc/`
+folder is GCC with its own licenses, listed in `gcc/README.txt`.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this work, as defined in the Apache-2.0 license, shall be dual

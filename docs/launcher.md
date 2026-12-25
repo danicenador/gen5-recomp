@@ -134,6 +134,41 @@ example a per-game saves directory the launcher can back up, and
 `GEN5_SETTINGS_FILE` to move `pc-settings.json`. Rebuilding never touches
 them.
 
+## Playing a game by its id
+
+A launcher that only starts programs with fixed arguments cannot read the
+JSON above or know an install's directory. `prepare` and `run --game` are for
+it. [RecompLauncher](https://recomplauncher.com) uses them through
+`recomplauncher.json`, which every release carries.
+
+```text
+gen5 prepare [--black2=<rom.nds>] [--white2=<rom.nds>] --data-dir=<directory> [--cc=<c-compiler>]
+gen5 run --game=<black2|white2> --data-dir=<directory> [--state-dir=<directory>] [options]
+```
+
+`prepare` installs each game whose ROM is given, as `install` does, and notes
+in `<directory>/games.json` which install the game's id plays. It accepts the
+versions `inspect` calls `supported`. It asks nothing and prints:
+
+- `progress <0-1> <text>` as it goes. A game already built by this gen5 is
+  left alone, and `progress 1 Already built` means there was nothing to do.
+- `wrong-input <id> <reason>` when the ROM given for that id is another game,
+  another version or not a DS ROM.
+
+It exits with 0 once every game it was asked for is ready, and with 1 and the
+reason on stderr otherwise. Without a ROM it brings every game in
+`games.json` up to date from the copy its install keeps, so an update needs
+no ROM from the player.
+
+Stop it by ending its process tree, compilers included. The next run clears
+what was left half done and reuses the finished objects. Only one `prepare`
+runs in a directory at a time.
+
+`run --game` plays the install noted for that id, and takes the other options
+of `run`. `--state-dir` is `GEN5_STATE_DIR` for this launch, so each game can
+keep its save in a folder of its own. It exits with 3 when the game is not
+set up for this gen5.
+
 ## Install layout
 
 ```text
@@ -158,6 +193,8 @@ is kept elsewhere with `GEN5_STATE_DIR`.
 - Windows 10 or later, 64-bit. `gen5.exe` and the game library need only
   system DLLs.
 - A graphics card with Direct3D 12 or Vulkan drivers.
-- A MinGW-w64 gcc to build with, on `PATH` or given with `--cc`. A portable
-  one such as [WinLibs](https://winlibs.com/) (UCRT) works without
-  installing it.
+- A MinGW-w64 gcc to build with, on `PATH` or given with `--cc`. Releases
+  bring one in `gcc/`: `--cc=<gen5's folder>/gcc/ucrt64/bin/gcc.exe`.
+  `scripts/bundle-gcc.ps1` makes that folder, and its `README.txt` says what
+  is in it, under which licenses, and where its source is. A portable one
+  such as [WinLibs](https://winlibs.com/) (UCRT) works too.

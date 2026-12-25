@@ -42,7 +42,16 @@ fn run() -> Result<(), String> {
     }
     let vars = gen5::env::load()?;
     if matches!(args.first().map(String::as_str), Some("run" | "boot")) && !vars.runtime_worker {
-        return gen5::runtime::reset::supervise(&args);
+        return match gen5::launcher::by_game(&args) {
+            Ok(None) => gen5::runtime::reset::supervise(&args, None),
+            Ok(Some(launch)) => {
+                gen5::runtime::reset::supervise(&launch.args, launch.state_dir.as_deref())
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(gen5::launcher::NOT_SET_UP_EXIT_CODE)
+            }
+        };
     }
     match args.first().map(String::as_str) {
         Some("debug") => gen5::debug::launch(&args[1..]),
@@ -70,6 +79,7 @@ fn run() -> Result<(), String> {
             }
         }
         Some("install" | "update") if args.len() >= 2 => install_command(&args),
+        Some("prepare") => gen5::launcher::prepare(&args[1..]),
         Some("code-info") if args.len() == 2 => code_info(Path::new(&args[1])),
         Some("analyze") if args.len() == 2 => analyze(Path::new(&args[1])),
         Some("codegen") if args.len() == 2 => codegen(Path::new(&args[1])),

@@ -50,8 +50,10 @@ jobs:
         run: |
           $name = "gen5-${{ github.ref_name }}-windows-x64"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/gen5.exe, README.md, LICENSE-MIT, LICENSE-APACHE $name
+          Copy-Item target/release/gen5.exe, README.md, LICENSE-MIT, LICENSE-APACHE, recomplauncher.json $name
           Copy-Item -Recurse docs (Join-Path $name docs)
+          # The compiler `install` needs, so players do not have to find one.
+          scripts/bundle-gcc.ps1 -Msys2 "${{ steps.msys2.outputs.msys2-location }}" -Destination "$name/gcc"
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           # A plain \n, so `sha256sum -c` reads it.

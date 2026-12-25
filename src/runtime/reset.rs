@@ -3,6 +3,7 @@
 //! Guest threads retain native call stacks. Starting a new worker also resets
 //! those stacks, the thread scheduler, graphics and sound together.
 use crate::Result;
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 pub const RESET_EXIT_CODE: i32 = 75;
@@ -11,10 +12,16 @@ pub fn is_reset_command(data: u32) -> bool {
     (data >> 8) & 0x7f == 0x10
 }
 
-pub fn supervise(args: &[String]) -> Result<()> {
+/// Runs the game in a process of its own, again after each soft reset.
+/// `state_dir` is passed on as `GEN5_STATE_DIR`.
+pub fn supervise(args: &[String], state_dir: Option<&Path>) -> Result<()> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     supervise_with(|restarting| {
-        Command::new(&executable)
+        let mut command = Command::new(&executable);
+        if let Some(state_dir) = state_dir {
+            command.env(crate::env::STATE_DIR.name, state_dir);
+        }
+        command
             .args(args)
             .env(crate::env::RUNTIME_WORKER.name, "1")
             .env(
